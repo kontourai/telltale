@@ -512,8 +512,8 @@ test("upgrade: a store failing during the upgrade look, at each write, then retr
   const base = await begin(reference);
   await reference.clock.advance(30 * MINUTE);
   // The writes of the upgrade look, in order: run 2 (carried), the poll record (the commit), run 1 (silent), run 3 (after its emit).
-  const expected = { 1: [keyOf(3)], 2: [keyOf(3)], 3: [keyOf(1), keyOf(3)] };
-  for (const failOn of [1, 2, 3]) {
+  const expected = { 1: [keyOf(3)], 2: [keyOf(3)], 3: [keyOf(1), keyOf(3)], 4: [keyOf(3), keyOf(3)] };
+  for (const failOn of [1, 2, 3, 4]) {
     const state = await legacyStore("0.1.1");
     let writes = 0;
     const set = state.set.bind(state);
@@ -533,6 +533,32 @@ test("upgrade: a store failing during the upgrade look, at each write, then retr
     assert.deepEqual(a, b, `write ${failOn}: the same store`);
   }
   assert.deepEqual(keysOf(base.events), [keyOf(3)]);
+});
+
+test("upgrade: a failed upgrade look commits no refusal, even in a store that keeps the very object it is handed", async () => {
+  // The store interface lets an implementation keep what it is given by reference.
+  const copy = await legacyStore("0.1.1");
+  const values = new Map(copy.keys().map((key) => [key, copy.get(key)]));
+  const state = { get: (key) => values.get(key), set: (key, value) => void values.set(key, value), delete: (key) => void values.delete(key), keys: () => [...values.keys()] };
+  const bad = { ...row(50, T0 + 16 * MINUTE), head_sha: "bad" };
+  const source = liveSource({ state, start: upgradedAt, listed: () => page(bad, row(3, T0 + 19 * MINUTE)) });
+  const reported = [];
+  let rejecting = true;
+  await source.host.subscribe("ci", {
+    event: () => {
+      if (rejecting) throw new Error("subscriber down");
+    },
+    refusal: (refusal) => void reported.push(refusal.dedupKey),
+  });
+  await source.clock.advance(0);
+  assert.equal(source.host.status("ci").state, "failing");
+  assert.equal(reported.length, 1, "the malformed row was reported before the event was rejected");
+  assert.equal(source.poll().v, 3, "the commit stays");
+  assert.deepEqual(Object.keys(source.poll().refused), [], "and holds no refusal of the look that failed");
+  rejecting = false;
+  for (let i = 0; i < 4; i++) await source.clock.advance(30 * MINUTE);
+  assert.equal(source.host.status("ci").state, "running");
+  assert.equal(Object.keys(source.poll().refused).length, 1, "the look that succeeds commits it");
 });
 
 test("limit (a): a run the old version delivered and forgot, absent from the page at the upgrade look, is delivered once more when it later appears valid and fresh", async () => {

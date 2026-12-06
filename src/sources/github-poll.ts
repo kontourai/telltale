@@ -1695,7 +1695,8 @@ function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, file
       const held = await load(id);
       const merged = [...new Set([...held, ...attempts])].sort((a, b) => a - b);
       if (merged.length === held.length) return;
-      await api.state.set(runRecordKey(id), merged);
+      // A store may keep the very value it is handed: it gets its own copy, never one this look goes on using.
+      await api.state.set(runRecordKey(id), [...merged]);
       attemptsOf.set(id, merged);
     };
 
@@ -1743,7 +1744,8 @@ function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, file
     }
     if (upgrading) {
       record.cursor = step.cursor;
-      await api.state.set("poll", record);
+      // A copy: the working record goes on changing in this look (refusals), and none of that is committed here.
+      await api.state.set("poll", structuredClone(record));
       for (const { id, attempt } of leftOut.values()) await remember(id, [attempt]);
     }
     const written = JSON.stringify(record);
@@ -1787,7 +1789,7 @@ function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, file
     // A refusal is kept only while its key is on a listing of this look. No time is involved.
     const onPage = new Set(listings.flatMap((l) => (l.kind === "runs" ? l.runs.map(runRowKey) : [])));
     for (const key of Object.keys(record.refused)) if (!onPage.has(key)) delete record.refused[key];
-    if (first || JSON.stringify(record) !== written) await api.state.set("poll", record);
+    if (first || JSON.stringify(record) !== written) await api.state.set("poll", structuredClone(record));
     api.status(step.outcome === "partial" ? "the last look may have missed runs beyond the page" : "");
   };
 }
