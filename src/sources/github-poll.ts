@@ -117,7 +117,7 @@ function ownData(object: unknown, key: string): unknown {
   try {
     if (typeof object !== "object" || object === null || types.isProxy(object)) return undefined;
     const descriptor = Object.getOwnPropertyDescriptor(object, key);
-    return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined;
+    return descriptor !== undefined && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
   } catch {
     return undefined;
   }
@@ -169,7 +169,10 @@ export function normalizeGitHubWorkflowRun(
   });
   if (!value || !id || !attempt || updatedAtMs === undefined) return refuse("malformed_request");
   if (value.status !== "completed") return refuse("malformed_request");
-  const repository = boundedText(isRecord(value.repository) ? value.repository.full_name : undefined);
+  // Read as 0.1.1 reads it. The object the name came from is kept: it is the one proof is asked of.
+  let polled: unknown;
+  // biome-ignore lint/suspicious/noAssignInExpressions: the second read is the one whose name is used.
+  const repository = boundedText(isRecord(value.repository) ? (polled = value.repository).full_name : undefined);
   if (!repository) return refuse("malformed_request");
   if (!sameRunRepository(repository, context.repository)) return refuse("wrong_repository");
   const conclusion = boundedText(value.conclusion);
@@ -195,25 +198,32 @@ export function normalizeGitHubWorkflowRun(
   if (updatedAtMs < context.receivedAt - maxAge) return refuse("stale_event");
   if (updatedAtMs > context.receivedAt) return refuse("malformed_request");
   // Every 0.1.1 check is done, read exactly as 0.1.1 reads: the row is admitted. What follows
-  // cannot change that. Where the run came from is proved from own data only: the run's two
-  // repository objects, and each one's name and id.
-  const polled = ownData(value, "repository");
-  const head = ownData(value, "head_repository");
-  const headRepositoryId = decimalId(ownData(head, "id"));
-  const repositoryId = decimalId(ownData(polled, "id"));
-  const headName = ownData(head, "full_name");
-  // From the repository itself only when the names admitted above are those objects' own, the head
-  // repository's name is this repository's, and the ids are both known and equal. Every other
-  // case, a deleted fork included, is another repository.
-  const crossRepository =
-    ownData(polled, "full_name") === repository &&
-    typeof headName === "string" &&
-    headName === headFullName &&
-    sameRunRepository(headName, repository) &&
-    headRepositoryId !== undefined &&
-    headRepositoryId === repositoryId
-      ? "false"
-      : "true";
+  // cannot change that, and cannot throw. Where the run came from is proved from own data only,
+  // asked of the very objects whose names were admitted above: each one's name and id.
+  let headRepositoryId: string | undefined;
+  let crossRepository: "true" | "false" = "true";
+  try {
+    headRepositoryId = decimalId(ownData(headRepositoryValue, "id"));
+    const repositoryId = decimalId(ownData(polled, "id"));
+    const headName = ownData(headRepositoryValue, "full_name");
+    // From the repository itself only when the names admitted are those objects' own data, the
+    // head repository's name is this repository's, and the ids are both known and equal. Every
+    // other case, a deleted fork included, is another repository.
+    if (
+      !types.isProxy(value) &&
+      ownData(polled, "full_name") === repository &&
+      typeof headName === "string" &&
+      headName === headFullName &&
+      sameRunRepository(headName, repository) &&
+      headRepositoryId !== undefined &&
+      headRepositoryId === repositoryId
+    ) {
+      crossRepository = "false";
+    }
+  } catch {
+    headRepositoryId = undefined;
+    crossRepository = "true";
+  }
   const fields: Record<string, string> = {
     repository,
     "workflow.path": workflowPath,

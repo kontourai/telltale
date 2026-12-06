@@ -189,6 +189,30 @@ test("where a run came from is proved from own data only, and proving it never c
   assert.deepEqual([at(twice).kind, at(twice).reason], ["refused", "malformed_request"], "as 0.1.1: the second read has no name");
   // A configured repository that is not text is another repository, never a throw.
   for (const configured of [null, undefined, 7]) assert.deepEqual([at(workflowRun(), configured).kind, at(workflowRun(), configured).reason], ["refused", "wrong_repository"]);
+  // A head repository that swaps itself for a matching plain object while its name is read: proof is asked of the object admitted.
+  const swapRun = workflowRun();
+  swapRun.head_repository = new Proxy({ full_name: REPO, id: FORK_ID }, { get: (target, key) => (key === "full_name" ? ((swapRun.head_repository = { full_name: REPO, id: REPO_ID }), target.full_name) : target[key]) });
+  assert.deepEqual(said(at(swapRun)), ["event", "true", false]);
+  // A value member that a descriptor only inherits is not own data.
+  const pollutes = workflowRun({ headRepository: Object.defineProperty({ full_name: REPO }, "id", { get: () => FORK_ID, enumerable: true }) });
+  Object.prototype.value = REPO_ID;
+  try {
+    assert.deepEqual(said(at(pollutes)), ["event", "true", false]);
+  } finally {
+    delete Object.prototype.value;
+  }
+  // Proof that throws is no proof, and the row is still the event it was.
+  const isSafeInteger = Number.isSafeInteger;
+  let calls = 0;
+  Number.isSafeInteger = (n) => {
+    if (++calls > 2) throw new Error("no");
+    return isSafeInteger(n);
+  };
+  try {
+    assert.deepEqual(said(at(workflowRun())), ["event", "true", false]);
+  } finally {
+    Number.isSafeInteger = isSafeInteger;
+  }
   // Plain data still proves it.
   assert.deepEqual(said(at(workflowRun())), ["event", "false", true]);
 });
