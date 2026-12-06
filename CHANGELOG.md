@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/kontourai/telltale/compare/v0.1.2...v0.1.3) (2026-12-06)
+
+
+### Fixes
+
+* record each delivered workflow run for good, and let the cursor only report gaps ([#13](https://github.com/kontourai/telltale/issues/13)) ([cd3e905](https://github.com/kontourai/telltale/commit/cd3e905a93c9d3b807e3c3b0d43216fbdf6d5989))
+
 ## [0.1.2](https://github.com/kontourai/telltale/compare/v0.1.1...v0.1.2) (2026-12-06)
 
 
