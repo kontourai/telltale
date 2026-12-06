@@ -89,6 +89,11 @@
       "source": "docs/design.md#the-github-poll-ported-from-stations-github-poll"
     },
     {
+      "id": "github-issues-and-pull-requests",
+      "title": "New GitHub issues and pull requests: baseline, cursor and allow-listed fields",
+      "source": "docs/design.md#new-issues-and-pull-requests"
+    },
+    {
       "id": "station-adoption",
       "title": "Moving Station's intake onto Telltale",
       "source": "docs/adoption/station.md"

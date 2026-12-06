@@ -151,19 +151,237 @@ consumer that refuses a request Telltale accepted calls `fail` too.
 ## github-poll
 
 Options: `repository` (required, `owner/repo`), `every` (`"1m"`–`"24h"`,
-default `"5m"`), `workflowFiles` (at most 4), `token` (secret), `backfill`
-(false), `maxEventAgeHours` (72). Binding: `fetch`.
+default `"5m"`), `reports` (`"workflow_runs"`, the default, `"issues"` or
+`"pull_requests"`), `workflowFiles` (at most 4), `token` (secret), `backfill`
+(false), `maxEventAgeHours` (72). `workflowFiles` and `backfill` apply to
+workflow runs only and are refused with another `reports`. Binding: `fetch`.
+One source reports one kind; add a source per kind.
 
-Event `workflow_run.completed`, payload: the `GITHUB_WORKFLOW_RUN_FIELDS`
-present on the run, all strings. `dedupKey`:
-`workflow_run:<id>:<attempt>:completed`. `occurredAt`: the run's `updated_at`.
-Refusals: `malformed_request`, `wrong_repository`, `stale_event`.
+| `reports` | Event | `dedupKey` | `occurredAt` | Payload |
+| --- | --- | --- | --- | --- |
+| `workflow_runs` | `workflow_run.completed` | `workflow_run:<id>:<attempt>:completed` | the run's `updated_at` | the `GITHUB_WORKFLOW_RUN_FIELDS` present on the run |
+| `issues` | `issue.opened` | `issue:<id>:opened` | the issue's `created_at` | `GITHUB_ISSUE_FIELDS`: `repository`, `issue.id`, `issue.number`, `issue.html_url`, `issue.author_association`, `issue.created_at` |
+| `pull_requests` | `pull_request.opened` | `pull_request:<id>:opened` | the pull request's `created_at` | `GITHUB_PULL_REQUEST_FIELDS`: `repository`, `pull_request.id`, `.number`, `.html_url`, `.author_association`, `.created_at`, `.draft`, `.head_sha`, `.cross_repository`, and when present `.base_ref` and `.head_repository_id` |
 
-Functions: `normalizeGitHubWorkflowRun(run, { repository, receivedAt, maxEventAgeMs? })`,
+Every payload value is a string (`draft` and `cross_repository` are `"true"`
+or `"false"`). `<id>` is GitHub's global id, not the number in the
+repository, so a webhook delivery of the same happening has the same key.
+
+Workflow runs are unchanged from 0.1.0: the configured `repository` is
+matched exactly, and the source and `listGitHubWorkflowRuns` accept a name
+whose two parts start and end with a letter or digit.
+
+For issues and pull requests:
+
+- **Repository grammar.** `owner/repo`, each part letters, digits, `.`, `_`
+  and `-`, at most 100 characters, neither `.` nor `..`. It applies to the
+  configured repository and to the name GitHub returns of it. The configured
+  name is matched without regard to case, and the event's `repository` is
+  GitHub's spelling.
+- **Never carried:** the title, body, labels, a `login`, the head branch
+  name, the head repository's name or its owner's.
+- **The head repository** is `pull_request.head_repository_id`, GitHub's
+  numeric id as a decimal string, left out when the fork was deleted; and
+  `pull_request.cross_repository`, `"true"` when that id is not the base
+  repository's or the head repository is gone.
+- **`pull_request.base_ref`** is carried when it is letters, digits, `.`,
+  `_`, `-`, `/`; starts with a letter or digit; is at most 100 characters;
+  has no `..` or `//`; and does not end in `/` or `.lock`. Otherwise it is
+  left out. A conservative filter, not Git's rule for a ref.
+- **Refusals:** `malformed_request`, `wrong_repository`, `stale_event`, each
+  reported once per item. A `created_at` more than a day ahead of the clock
+  is `malformed_request`. A number whose answer was not that item, and an
+  item whose key was already given in the same look, is one
+  `malformed_request` refusal with `dedupKey`
+  `issue:<owner/repo>#<number>:unreadable` (or `pull_request:…`).
+- **The first look is the starting point** and reports nothing. What the
+  repository already holds is not reported later either, for every item the
+  first look reached: the newest page, and up to 30 numbers above it (2
+  without a token), where issues transferred in can lie unlisted. No clock decides what is new: the source keeps
+  one number, below which everything is done.
+- **Every number is classified, in ascending order.** Nothing is skipped: a
+  burst is caught up over later looks, oldest first, and the status note
+  says `catching up: <n> numbers behind` meanwhile. The `issues` source
+  passes pull requests and the `pull_requests` source passes issues without
+  a word.
+- **An issue transferred in** from another repository takes the next number
+  and keeps its old creation time, so GitHub never lists it as newest. Each
+  look therefore also asks for the numbers above the newest item, until 10
+  in a row are not items (1 without a token). A transferred item is found
+  when it is within that many numbers above the newest item, or as soon as
+  anything newer is opened.
+- **Delivery to subscribers is at least once.** An item counts as taken only
+  when every subscriber took it; when one fails, the look is retried from
+  that item and a subscriber that had taken it gets it again, with the same
+  `dedupKey`. Dedupe on `dedupKey`.
+- **An item that is not taken before it passes the freshness bound is
+  refused as stale, once.** Nothing is remembered about an observation that
+  was not taken: its number is read again and classified against the clock
+  again. `maxEventAgeHours` (72 by default) is therefore also how long a
+  subscriber may be failing before what it missed arrives as `stale_event`
+  refusals instead of events.
+- **The token** must be allowed to read issues, for either stream, and pull
+  requests as well for `pull_requests`: both streams find the numbers
+  through the issues endpoints. Omit it for a public repository.
+- **A look costs** 11 requests when nothing is new, 2 without a token. With
+  new numbers it adds one to confirm the newest number and one to read the
+  repository, and calls for the numbers the newest page does not hold and
+  for describing pull requests, out of an allowance of 30 calls a look with
+  a token and 2 without: 33 and 5 requests when the allowance is used up,
+  and never more than 35 and 7. The allowance counts calls, not numbers: a
+  number on the page costs none, a pull request on neither page two.
+- **A look fails,** with its own fixed `error` in the status:
+  - a failed request, named by what was asked for and nothing the response
+    said: `GitHub did not accept the credential for the issues listing` (a
+    401), `GitHub answered HTTP 403 for the issues listing`, `GitHub did not
+    answer in time for an issue`, and the like, for `the issues listing`,
+    `the pulls listing`, `an issue`, `a pull request` or `the repository`.
+    A 403 and a 429 are failures like any other, not refused credentials.
+    What was read before it has been delivered and kept.
+  - `the repository is not the one this source started with; clear its state
+    to start again`: the name now stands for another repository (deleted and
+    created again). Nothing is reported and the stored cursor is kept.
+  - `the stored cursor is not this source's; clear its state to start again`.
+
+Functions, workflow runs: `normalizeGitHubWorkflowRun(run, { repository, receivedAt, maxEventAgeMs? })`,
 `listGitHubWorkflowRuns({ repository, workflowFile?, token?, perPage?, signal?, fetch? })`,
 `githubPollStep({ listings, cursor, repository, observedAt, maxEventAgeMs? })`,
-`workflowRunSemanticKey(id, attempt)`. Constants: `CURSOR_OVERLAP_MS`,
-`DEFAULT_MAX_EVENT_AGE_MS`, `MAX_PINNED_WORKFLOW_FILES`, `WORKFLOW_RUN_COMPLETED`.
+`workflowRunSemanticKey(id, attempt)`.
+
+Functions, issues and pull requests:
+
+- `normalizeGitHubIssue(issue, { repository, receivedAt, maxEventAgeMs? })` and
+  `normalizeGitHubPullRequest(pullRequest, { ...same })` return
+  `{ kind: "event", semanticKey, number, fields, createdAtMs }` or
+  `{ kind: "refused", reason, semanticKey, number?, createdAtMs? }`
+  (`GitHubItemNormalization`). The pull request is the object the pulls
+  endpoints return. `receivedAt` only classifies: `created_at` older than
+  `maxEventAgeMs` is `stale_event`, more than a day ahead is
+  `malformed_request`.
+- `listGitHubIssues({ repository, token?, cursor?, signal?, fetch? })` and
+  `listGitHubPullRequests({ ...same })` return `GitHubItemListing`:
+  - `{ kind: "items", top, numbers, repositoryId?, stopped?, detail? }`.
+    - `top`: the highest number found to be an item, by the newest page of
+      the issues listing (confirmed by a read of that number) and by the
+      look above it; 0 for none. A pull request that was found and could
+      not be described yet counts: the reading stopped before it, and the
+      step is behind by it.
+    - `numbers`: one reading (`GitHubNumberReading`) for each number from
+      the cursor's watermark up to `top`, in order and without a hole, as
+      far as the reading got; empty without a cursor.
+    - `repositoryId`: GitHub's id of the repository, read by name as the
+      last request. Present at a baseline, whenever `numbers` is not empty,
+      and when `top` is below the watermark.
+    - `stopped`: `budget`, `unauthorized` or `unavailable`, when the reading
+      ended early; `detail` says which request failed.
+  - A reading is `{ number, found, item? }`. `found` is `issue` or
+    `pull_request` (with `item`, the row cut down to the plain members the
+    normalizers read, when it is of the stream asked for); `nothing` (GitHub
+    answered 404, 410 or 301 for the number); or `unreadable` (it answered
+    200 with something that is not that item).
+  - `{ kind: "failed", outcome, detail }` when nothing can be believed: the
+    newest page could not be read, a baseline's newest number could not be
+    confirmed or it could not look above the top, or the repository did not
+    answer as this repository. `unauthorized` for a 401, `unavailable`
+    otherwise. `detail` is fixed text naming the request, such as `GitHub
+    answered HTTP <status> for the issues listing`, never the response's
+    words.
+  - Requests, in order:
+    1. the newest page of the issues listing;
+    2. one read of its highest number, when that is above the watermark (a
+       number that does not answer as itself is dropped and the next
+       tried, three at most). When none is confirmed, the numbers are asked
+       for upward from the watermark instead (step 4), no row of the page
+       is believed, and step 5 is always made;
+    3. one for each number up to `top` that the page does not hold; for
+       pull requests one page of the pulls listing and one request for each
+       pull request it does not hold;
+    4. the numbers above `top`, until 10 in a row are not items (1 without
+       a token);
+    5. the repository, when there is a `repositoryId` to return.
+
+    Steps 3 and 4 share an allowance of 30 calls with a token and 2
+    without. It counts calls, not numbers: a number the page holds costs
+    none, and a pull request neither page holds costs two.
+
+    | One poll | With a token | Without |
+    | --- | --- | --- |
+    | Nothing new (steps 1 and 4) | 11 requests | 2 |
+    | Nothing new, and the newest page ends below the watermark (steps 1, 4 and 5) | 12 | 3 |
+    | New numbers, all on the newest page | 13 (14 for pull requests) | 4 (5 for pull requests) |
+    | The allowance used up | 33 | 5 |
+    | The most a poll can ask (three reads in step 2, the allowance, step 5) | 35 | 7 |
+
+  - Each request has a ten-second deadline and gives way to `signal`; a
+    body that never arrives ends there, as `unavailable`, and a response
+    that arrives after `signal` fired is cancelled unread. No body is left
+    locked. A `fetch` that ignores its signal may keep its own request
+    open after the lister has answered. A page may be
+    64 MiB, a single item 2 MiB.
+  - The token needs read access to issues; `listGitHubPullRequests` also
+    needs read access to pull requests.
+  - A repository outside the grammar throws; a cursor the step would refuse
+    returns an empty listing without a request.
+- `githubCreatedPollStep({ resource, listing, cursor, repository, observedAt, maxEventAgeMs? })`,
+  `resource` `"issue"` or `"pull_request"` (`GitHubCreatedResource`), returns
+  `{ outcome, observations, cursor, behind?, detail? }` (`GitHubCreatedPollStep`).
+  - `cursor` (`GitHubCreatedPollCursor`) is
+    `{ resource, repository, repositoryId, watermark }`: the stream; the
+    configured repository in lower case; GitHub's id of that repository, a
+    positive safe integer; and a non-negative safe integer (`-0` is taken
+    for `0`). In that
+    repository every number at or below the watermark has been classified,
+    and if it was an item of the stream it has been handed on.
+  - A cursor is accepted only as a plain record (prototype
+    `Object.prototype` or none) with exactly those four own members, all
+    plain data and all enumerable. No getter or proxy trap is run to find
+    out.
+  - `outcome`:
+    - `ok`: every number up to `top` was classified. That includes a
+      `top` below the watermark, in the same repository: the newest item
+      was deleted or transferred away after it was handed on, nothing is
+      new, and the cursor is unchanged;
+    - `partial`: the lister's allowance of calls ran out first;
+    - `unauthorized` or `unavailable`: a request failed, or the listing
+      does not say which repository it read where that is needed (readings,
+      or a `top` below the watermark, without a `repositoryId`). `detail`
+      says which;
+    - `repository_changed`: the listing's `repositoryId` is not the
+      cursor's. Nothing was done and the cursor is unchanged;
+    - `invalid_cursor`: the cursor is not one for this resource and
+      repository. Nothing was done, and `cursor` is the very value passed
+      in.
+
+    On the first four the observations are real and the returned cursor is
+    the one to store once they are handled. On every outcome but
+    `invalid_cursor` the returned cursor is a new plain record that is
+    unchanged by `JSON.parse(JSON.stringify(cursor))`.
+  - With an `undefined` cursor the step is the baseline: no observations, a
+    watermark of `top` and the listing's `repositoryId`.
+  - `observations` (`GitHubItemObservation`, a normalization that always has
+    its `number`): lowest number first, one for each item of the stream and
+    one refusal for each unreadable number. No `semanticKey` occurs twice: an
+    item that would repeat one is a `malformed_request` refusal under
+    `issue:<owner/repo>#<number>:unreadable`.
+  - The watermark returned is the number of the last reading taken, never
+    above `top`: numbers that were not items above the highest item are not
+    passed.
+  - `observedAt` only classifies, and is asked again each time a number is
+    read: an observation that was not handled before its item passed
+    `maxEventAgeMs` comes back as a `stale_event` refusal.
+  - `behind`: how many numbers up to `top`, the highest number known to be
+    an item, are still to be classified; 0 when caught up; absent when nothing of the listing was taken.
+  - A `repository` outside the grammar throws.
+- `githubCreatedCursorAfter(cursor, observation)` returns the cursor to store
+  once `observation` has been durably handled: the same stream and
+  repository, with the watermark at the observation's number. Store it after
+  each observation; store the step's own cursor after the last.
+- `issueSemanticKey(id)`, `pullRequestSemanticKey(id)`.
+
+Constants: `CURSOR_OVERLAP_MS`, `DEFAULT_MAX_EVENT_AGE_MS`,
+`MAX_PINNED_WORKFLOW_FILES`, `WORKFLOW_RUN_COMPLETED`, `ISSUE_OPENED`,
+`PULL_REQUEST_OPENED`, `GITHUB_WORKFLOW_RUN_FIELDS`, `GITHUB_ISSUE_FIELDS`,
+`GITHUB_PULL_REQUEST_FIELDS`.
 
 ## folder
 

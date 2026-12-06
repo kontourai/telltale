@@ -15,7 +15,8 @@ before 1.0.
 > thing that reports what happened. It shows; it does not steer.
 
 Telltale holds typed **sources** that report what happens elsewhere: a webhook
-call, a GitHub workflow run, a file dropped in a folder. Each source turns
+call, a GitHub workflow run, a new issue or pull request, a file dropped in a
+folder. Each source turns
 what it sees into one normalized **event**, stamped with the **trust** of the
 place it entered — never with anything the event itself says.
 
@@ -68,7 +69,7 @@ These are enforced in code and each has a test that fails without it.
 | Type | Reports | Notes |
 | --- | --- | --- |
 | `webhook` | `received` `{ credentialId, body, headers }` | Transport-agnostic: your HTTP server passes the raw request to `host.receive()`. Schemes `signed-timestamp`, `signed-body` (GitHub), `bearer`. Replay ledger, per-credential limit, global unauthenticated budget. |
-| `github-poll` | `workflow_run.completed` (allow-listed string fields) | One bounded page per poll, a cursor with overlap, freshness bound, refusals with closed reasons. The normalizer and cursor step are exported as pure functions. |
+| `github-poll` | `workflow_run.completed`, or with `reports`: `issue.opened` or `pull_request.opened` (allow-listed string fields) | Bounded requests, a cursor with overlap, freshness bound, refusals with closed reasons. An issue or pull request carries its id, number, URL, author association and creation time, never its title, body, labels, a `login`, the head branch name or a fork's name. Issues and pull requests are worked through by the number GitHub gives them, in ascending order: no clock decides what is new, no number is skipped, and a burst is caught up over later polls. The cursor is bound to GitHub's id of the repository, so a repository created again under an old name stops the source. A token must be allowed to read issues for either kind, and pull requests as well for `pull_request.opened`. The normalizers and cursor steps are exported as pure functions. |
 | `folder` | `added`, `changed` `{ file, size }` | Scans on the host's poll; a file counts once two scans agree. Never follows links; pins the folder's identity; bounded by files, folders, depth and entries. |
 
 MQTT, chat bots, FTP, HTTP polling and command sources are later slices.

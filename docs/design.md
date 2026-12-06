@@ -28,7 +28,7 @@ interface TelltaleEvent<P = unknown> {
   id: string;          // random UUID, unique per emission
   ts: string;          // ISO-8601, host clock, when Telltale received or observed it
   topic: string;       // `${source.id}/${name}`
-  name: string;        // "received", "workflow_run.completed", "added", ...
+  name: string;        // "received", "workflow_run.completed", "issue.opened", "added", ...
   source: { id: string; type: string };
   payload: P;          // redacted; outside content unless trust is "owner"
   trust: "owner" | "untrusted";
@@ -342,6 +342,330 @@ nothing, so a new source cannot wake work for runs that finished before
 anyone asked. Telltale defaults to pine's rule; `backfill: true` is Station's
 behavior, named and opt-in.
 
+### New issues and pull requests
+
+The same three layers report an issue or a pull request once, when it is
+opened. A consumer turns them on to start work for what arrives, so three
+things matter: nothing an outsider wrote reaches the event, turning it on
+reports nothing that was already there, and nothing that arrives is skipped.
+
+**The cursor is a number, and it means one thing.** GitHub numbers a
+repository's issues and pull requests in one sequence (discussions take
+numbers from it too, so not every number is an issue or a pull request). The
+cursor is `{ resource, repository, repositoryId, watermark }`, and its
+meaning is:
+
+> in the repository GitHub knows by `repositoryId`, every number at or below
+> the watermark has been classified, and if it was an item of this stream it
+> has been handed on.
+
+Nothing else is inferred. A poll classifies the numbers above the watermark
+one by one, in ascending order, and never passes a number it could not
+classify. So no clock decides what is new, the order of a listing decides
+nothing, and a burst is caught up over later polls instead of being skipped.
+The id is there because a name is not a repository: one deleted and created
+again under its name starts its numbers at 1, and a watermark counted in the
+old one says nothing about the new. The workflow-run step keeps its time
+cursor: a run is reported when it *completes*, which no number orders.
+
+**Normalizers.** `normalizeGitHubIssue` and `normalizeGitHubPullRequest`
+carry the repository, GitHub's global `id`, the `number`, the exact
+`html_url`, `author_association` (GitHub's closed set, nothing else) and
+`created_at`. A pull request adds `draft`, the head SHA, the base branch,
+and two facts about the head repository. **Never** the title, body, labels,
+a `login`, the head branch name or the head repository's name: whoever opens
+the item writes them.
+
+- The repository is read from where GitHub states it (`repository_url` on an
+  issue, `base.repo.full_name` on a pull request) and must pass the
+  `owner/repo` grammar before anything is built from it: two parts of
+  letters, digits, `.`, `_` and `-`, neither `.` nor `..`. The configured
+  repository is checked against the same grammar first, and only then
+  compared, without regard to case: GitHub answers a request for
+  `oCtOcAt/HeLlO-wOrLd` with `octocat/Hello-World`. GitHub's spelling is the
+  one the page URL is checked against (exactly
+  `https://github.com/<repository>/issues/<number>` or `.../pull/<number>`)
+  and the one the event carries.
+- **The head repository is an id and a yes or no.** A fork's name is a
+  phrase its owner writes, and so is the account name in front of it, so
+  neither is read. `pull_request.head_repository_id` is GitHub's numeric id
+  of the head repository, left out when the fork was deleted.
+  `pull_request.cross_repository` is `"true"` when that id is not the base
+  repository's, and when the head repository is gone. (The workflow-run
+  event still carries `run.head_repository`, a name, as in 0.1.0.)
+- `pull_request.base_ref` is chosen by whoever may create a branch. It is
+  carried only when it passes a conservative filter: letters, digits, `.`,
+  `_`, `-` and `/`, at most 100 characters, no `..`, no `//`, no `/` or
+  `.lock` at the end. That is deliberately not Git's rule for a ref, which
+  allows far more. Outside the filter it is **left out**, not passed on and
+  not a refusal: the pull request is still real.
+- `created_at` must be a real instant (31 February is refused, not rolled
+  into March). It only classifies: older than the freshness bound is
+  `stale_event`, and more than a day after the caller's clock is
+  `malformed_request`. A day, because a caller's clock that runs behind must
+  not refuse a new item: a refused item is not looked at again.
+- Refusals are the workflow run's (`malformed_request`, `wrong_repository`,
+  `stale_event`). The semantic key is `issue:<id>:opened` or
+  `pull_request:<id>:opened`, from the global id a webhook delivery of the
+  same happening carries, so poll and push give one key. An item with a
+  `pull_request` member is refused by the issue normalizer: it is not an
+  issue.
+
+**Listers.** `listGitHubIssues` and `listGitHubPullRequests` ask GitHub about
+the numbers above a watermark.
+
+- *The top.* Each call reads the newest page of the repository's issues
+  listing (open and closed, 100 rows), for either stream: that listing shows
+  issues and pull requests alike. The highest number on it is the first
+  candidate for `top`, the highest number known to be an item. This is the
+  only thing taken from the order of a listing, and two items created in one
+  second, in whichever order GitHub lists them, cannot move the highest
+  number off a 100-row page. An empty page is `top` 0. A page with rows and
+  no usable number among them is a failed listing.
+- *A row is a claim.* A row that claims a number above the watermark is
+  believed, as the top, only once a direct read of that number answers 200
+  with that same number. A claim that is not confirmed is dropped and the
+  next highest tried, three at most. One row claiming the largest number
+  there is can therefore not put a watermark out of reach. Two rows of a page that claim one number are both set aside, and
+  a read of the number says what it is: which row came first decides
+  nothing.
+- *When no claim is confirmed.* Three listed numbers that are gone before
+  they are read (deleted, or converted, in between) must not hold up the
+  items below them. With a cursor the reading then starts from the
+  watermark instead: the numbers above it are asked for one by one, like the
+  look above the top below, within the allowance, and on past numbers that
+  are not items for as far as the page claimed there was something. No row
+  of the page is believed there: a number above the highest confirmed one
+  is classified only by a read of that number. The repository is read last,
+  as on every path, before anything of it counts. Without a token this
+  reaches an item directly above the watermark; one that lies behind two
+  numbers that are not items waits for a poll whose top is confirmed.
+  Without a cursor no baseline is taken from such a page; the next poll
+  takes it.
+- *The walk.* For every number from the watermark up to `top`, lowest first:
+  the page's row if the page holds that number; otherwise one direct read of
+  that number. GitHub's answer classifies it:
+
+  | Answer | Means |
+  | --- | --- |
+  | 200, the row of that number | an issue, or a pull request if it has a `pull_request` member |
+  | 200, anything else | `unreadable`: one `malformed_request` refusal, and the walk goes on |
+  | 404, 410, 301 | not an item here: never assigned, a discussion, deleted, transferred away. The walk goes on |
+  | 401, 403, 429, 5xx, a timeout, an abort, a body over the bound | the walk **stops before this number** |
+
+  A row of the page that has no usable number is simply not in the lookup,
+  so its number gets a direct read: a row the listing garbled is recovered.
+- *Above the top.* An issue transferred in from another repository takes
+  the next number here and keeps the creation time it had there, so a
+  listing sorted by creation time never shows it as newest. After the walk,
+  the numbers above the top are therefore asked for one by one until 10 in a
+  row are not items (1 without a token). Each item found is classified like
+  any other, becomes the top, and the count starts again from it. So a
+  transferred item is found at once when it lies within 10 numbers (1
+  without a token) above the newest item the poll knows of, and otherwise as
+  soon as anything newer is opened: that item is on the page, and the walk
+  reads every number below it.
+- *Numbers that are not items above the top are not passed.* Nothing may be
+  there yet. The readings end at the highest item found, the watermark does
+  not go beyond it, and the same numbers are asked for again by the next
+  poll.
+- *The page can end below the watermark.* The newest item was deleted or
+  transferred away after it was handed on, or the item at the watermark was
+  itself transferred in and is not listed as newest; a page with no rows at
+  all, against a watermark above 0, is the same state. Nothing is asked
+  about the watermark's own number, whose answer would decide nothing. What
+  matters is that it is still the same repository, so the repository is
+  read (below), on every poll while this lasts. The look above the top
+  starts above the watermark.
+- *The baseline* (no cursor) is the page, the confirmation of its highest
+  number, the look above the top and the read of the repository. Its `top`
+  is the highest item found by the listing and the look above it, and no
+  reading is returned. The look is within the allowance below like every
+  other read. So "what was already there is not reported" holds for the
+  items the baseline reached: when more than 30 items in a row (2 without a
+  token) lie above the newest listed item, all transferred in, the baseline
+  is the highest one reached and the rest are reported by the following
+  polls.
+- *Pull requests* are described by the pulls endpoints, since the issues
+  endpoints do not carry a draft flag, a base or a head. The newest page of
+  the pulls listing serves most of them in one request, made only when the
+  walk reaches a pull request; one it does not hold is read by its number.
+  If the description cannot be read, the walk stops before that number;
+  the number is known to be an item, so it counts as `top` and the poll is
+  behind by it, not caught up.
+- *The allowance.* The calls made for single numbers (an issue, a pull
+  request) and for the pulls page are counted together: 30 a poll with a
+  token and 2 without. It is an allowance of calls, not a count of numbers:
+  a number the page holds costs none, and a pull request that neither page
+  holds costs two. Past it the reading stops before the next number. The
+  page, the reads that confirm the top and the read of the repository are
+  not counted. GitHub allows 5,000 requests an hour with a token and 60
+  without, and a source polls twelve times an hour by default:
+
+  | One poll | With a token | Without |
+  | --- | --- | --- |
+  | Nothing new: the page and the look above the top | 11 requests | 2 |
+  | Nothing new, and the newest page ends below the watermark: the same, and the repository | 12 | 3 |
+  | New numbers, all on the newest page: the page, the top confirmed, the look above, the repository | 13 (14 for pull requests: the pulls page) | 4 (5 for pull requests) |
+  | Catching up beyond the page: the page, the top confirmed, the whole allowance, the repository | 33 | 5 |
+  | The most a poll can ask: the page, three reads for the top, the whole allowance, the repository | 35 | 7 |
+
+  So a quiet source spends 132 requests an hour of a token's 5,000, a
+  catching-up one 396 and none more than 420. An anonymous one spends 24 an
+  hour when quiet and its 60 while catching up; the two extra reads of the
+  worst case would take it past 60, where GitHub answers 403, the look
+  fails as `unavailable` and backs off, and nothing is lost. With one call
+  left and a pull request to describe, the pull request is asked for by its
+  number rather than the pulls page, so that every poll classifies at least
+  one number.
+- *Which repository.* A name can come to stand for another repository, and a
+  repository that is renamed, removed or closed to the caller while a poll
+  runs answers 301 or 404 for every number, which would read as "none of
+  these is an item". So whenever a poll returns readings that would move a
+  cursor, at every baseline, and whenever `top` is below the watermark, the
+  last request reads the repository by its name. It must answer 200 with a
+  positive integer `id` and a `full_name` that is the configured name
+  (without regard to case). If it does not, the whole listing fails and
+  nothing that was read is believed. If it does, the id is returned with the
+  readings as `repositoryId`. A poll that found nothing new does not make
+  this request: it moves nothing, and the first poll that would move the
+  cursor is checked.
+- *Requests.* Every request and every read of a body races the caller's
+  signal and a ten-second deadline. When either fires, the body is
+  cancelled without waiting for the cancel to finish and the answer is
+  `unavailable`, so a response whose body never arrives cannot hold a poll.
+  A response that arrives after the signal fired is cancelled before a
+  reader is taken on its body. A reader that was taken is released on every
+  path (after a completed read; after the cancel, which is not waited for,
+  on a stop, at the deadline and over the bound), so no body is left locked,
+  and the deadline's timer is cleared on every path. That is all of the
+  lister's own: a transport that ignores the signal can still keep its own
+  request, and the promise for it, open after the lister has answered. Only
+  a 200's body is read.
+  A 401 is `unauthorized`; a 403 and a 429 are `unavailable`. A failure is
+  named by its status code and by which request it was (`the issues
+  listing`, `the pulls listing`, `an issue`, `a pull request`, `the
+  repository`), and by nothing the response said. Redirects are not followed
+  and no address is taken from a response, so the token goes nowhere a
+  response names. A page may be 64 MiB and a single item 2 MiB: items arrive
+  with their bodies, GitHub cannot be asked to leave them out, and a bound
+  that a few long issues exceed would let anyone who may open one stop the
+  poll.
+- *Projection.* As each answer arrives, an item is cut down to the members
+  the normalizers read, each copied by name and only when it is a string, a
+  number or a boolean. A member of any other shape becomes one fixed marker
+  that every normalizer refuses. Of the head repository only the id is kept.
+  What a lister returns therefore holds no free text and nothing nested.
+- *What the token must be allowed.* Both streams read the issues listing and
+  single issues, so both need read access to issues; the pull request stream
+  also reads the pulls endpoints and needs read access to pull requests.
+  Both read the repository itself (metadata, which every token for a
+  repository has). GitHub answers a missing permission with 403 or 404,
+  which is `unavailable`; the failure says which request it was.
+
+**The step.** `githubCreatedPollStep` is pure: given what a lister read and
+the stored cursor, it returns what to hand on and the next cursor.
+
+- **An undefined cursor is a baseline.** Nothing is handed on, the
+  watermark is `top` and the cursor takes the listing's `repositoryId`. A
+  listing without one starts nothing. The step, not only the source, holds
+  the baseline rule, because a consumer taking the pure layer would
+  otherwise start work for every item a repository has.
+- **A cursor is moved only in its own repository.** A listing whose
+  `repositoryId` is not the cursor's gives the outcome `repository_changed`:
+  no observations, the cursor unchanged. A listing that would move the
+  cursor and names no repository is `unavailable`.
+- **A `top` below the watermark is a poll with nothing new,** in the same
+  repository: `ok`, nothing behind, the cursor unchanged. The numbers up to
+  the watermark are done whether or not their items still exist. It needs
+  the listing's `repositoryId`, like a step that moves the cursor: with
+  another id it is `repository_changed`, and without one `unavailable`.
+- Otherwise it takes the readings in turn. Each must be the next number; one
+  that is out of turn ends the walk, so a number is never skipped whoever
+  built the listing. An item of this stream is normalized into an event or
+  a refusal. An item of the other stream, and a number that is not an item,
+  are passed without a word. An unreadable number is one
+  `malformed_request` refusal keyed by the repository and the number, since
+  an id from such an answer cannot be trusted.
+- **A key is given once in a step.** A second item that would carry a key
+  already given (two numbers answering with one id) is refused as
+  `malformed_request` under the key of its place, like an unreadable
+  number. A consumer dedupes on the key, so a repeat would be dropped
+  silently.
+- The watermark is the last number classified and never falls. Readings
+  above `top` are not taken, so numbers that were not items above the
+  highest item do not move it. When the walk ended before `top`, the outcome
+  says why (`partial` for the budget, `unauthorized` or `unavailable` for a
+  failed request) and `behind` says how many numbers are still to come.
+  Observations made before the stop still count. A failed request is a
+  failed poll even when it failed above the top, with nothing known left.
+- **The cursor is checked, in full.** It must be a plain record (its
+  prototype `Object.prototype` or none) whose own members are exactly the
+  four, all plain data and all enumerable (a watermark of `-0` is taken for
+  `0`, which is what JSON would make of it): a member that does not enumerate
+  would be lost when the cursor is stored as JSON. A proxy is refused before
+  anything else touches it, and the members are read from property
+  descriptors, so no getter and no trap is ever run. Anything else (a bare
+  number, an extra key, an inherited member, a class instance, a cursor of
+  the other stream) gives the outcome `invalid_cursor`: no observations, and
+  the very value passed in handed back. It is never taken for "no cursor",
+  which would start a quiet baseline and drop whatever was opened meanwhile.
+  Only `undefined` is a baseline; a consumer resets deliberately, by storing
+  none.
+- **Every cursor returned is a new plain record** of the four members, on
+  every outcome but `invalid_cursor`, changed or not. Written as JSON and
+  read back it is the same cursor.
+
+**What to store, and when.** The step's cursor says every number up to its
+watermark is done, so it may be stored only once every observation of the
+step has been durably handled. A consumer that handles them one at a time
+stores, after each, the cursor `githubCreatedCursorAfter(cursor, observation)`
+returns: the same stream with the watermark at that observation's number.
+If handling one fails, the stored watermark is below it and the next poll
+starts again there, whatever has arrived since. After the last observation
+the step's own cursor is stored; it also covers the numbers after the last
+item that were not items.
+
+The `github-poll` source does exactly that for `reports: "issues"` and
+`"pull_requests"`: it delivers lowest number first and stores the cursor
+after each observation every subscriber took. If a subscriber fails on a
+number, the stored watermark is the one before it. Delivery is therefore
+**at least once**: an item counts as taken only when every subscriber took
+it, so a subscriber that had already taken the item another one failed on
+gets it again, with the same `dedupKey`. Consumers dedupe on `dedupKey`.
+While the source is behind, its status note says by how many numbers. A
+request that failed mid-walk fails the look after what was read has been
+delivered and kept, and the status error says which request it was. A
+stored cursor that fails the check, and a repository that is no longer the
+one the cursor was counted in, each fail the look with a fixed error instead
+of starting over. There is no `backfill` for these: the first look is always
+the starting point.
+
+**An item not taken in time is refused as stale.** Nothing is remembered
+about an observation that was handed on and not taken. The next poll reads
+its number again and classifies it against the clock again. So an item that
+is not taken before it passes the freshness bound (72 hours by default) is
+refused as `stale_event`, once, instead of being delivered late: the bound
+holds whoever was slow.
+
+**What is and is not covered.**
+
+- *An issue transferred in from another repository* is found by the look
+  above the top, or by the walk once anything newer is opened. It keeps its
+  original creation time, so it is refused `stale_event` when that is past
+  the freshness bound: reported as a refusal, not lost. One that was already
+  there at the baseline is part of the baseline when the baseline's look
+  reached it.
+- *The newest item is deleted, or transferred away, after it was handed on.*
+  The listing then ends below the watermark. Each poll reads the repository,
+  finds it the same, and reports nothing; the next item opened takes the
+  next number and is reported once. A repository created again under the
+  name gives the same listing and another id, and stops the source.
+- *A number that is not an item is not looked at again* once an item above
+  it has been found. If GitHub later serves an item under that number
+  (replication delay, an account hidden and later restored), it is not
+  reported.
+
 ## The folder, and Ephemeris's directory watcher
 
 Ephemeris's `DirectoryWatcherSource` scans existing files at start and then
@@ -385,6 +709,7 @@ over a file or database.
   where), FTP, HTTP poll (over Forage's pinned acquisition), command (in the
   consumer's sandbox).
 - A GitHub push normalizer for `signed-body` deliveries producing the same
-  `workflow_run.completed` event and `dedupKey` as the poll.
+  `workflow_run.completed`, `issue.opened` and `pull_request.opened` events
+  and `dedupKey`s as the poll.
 - Ephemeris-backed scheduled events through the same intake.
 - A durable file `StateStore` and replay ledger for standalone use.
