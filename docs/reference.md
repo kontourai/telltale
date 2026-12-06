@@ -186,10 +186,10 @@ For workflow runs:
   this repository's name without regard to case, and `"true"` in every other
   case (a deleted fork, another name, and a missing id on either side: a run
   from the repository itself whose payload lacks an id is reported as
-  `"true"` and carries no branch). This is proved from own data only: the run's
-  two repository objects and each one's name and id must be plain own
-  members, as they are in parsed JSON; a getter, an inherited member or a
-  proxy is no proof and gives `"true"`; and `run.head_repository`, the name, only when it is an `owner/repo`:
+  `"true"` and carries no branch). This is proved from own data only: each of
+  the run's two repository objects must give its name and id as plain own
+  members, as parsed JSON does; a name or id behind a getter, an inherited
+  member or a proxy is no proof and gives `"true"`; and `run.head_repository`, the name, only when it is an `owner/repo`:
   an owner of letters, digits, `_` and `-` (at most 39), a repository of
   letters, digits, `.`, `_` and `-` (at most 100, not `.` or `..`). A name that
   fails is left out, never rewritten, and the run is still reported.
