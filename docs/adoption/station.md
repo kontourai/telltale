@@ -258,8 +258,14 @@ Mapping a Telltale observation to Station's `AutomationEvent`:
 }
 ```
 
-`githubPollStep` returns the overlap re-reads, so Station's transport-duplicate
-counts are unchanged. The step does not apply the first-look rule; Station's
+`githubPollStep` returns every fresh, valid run on the page, every poll it is
+there (the cursor never hides one: a run can appear late with a time before
+the cursor), so Station's dedupe on `semanticKey` has to hold for as long as
+it can, not only for the window. Store the cursor the step returns after `ok`
+and after `partial`; it is always a number and never lower. `partial` means
+this look may have missed runs beyond a full page, and the next complete look
+is `ok`. `listGitHubWorkflowRuns` no longer reads `total_count` or `Link`; its
+`partial` is `true` for a full page. The step does not apply the first-look rule; Station's
 current first poll (process the window) is preserved. Station resolves its
 credential binding and settles it around `listGitHubWorkflowRuns`, passing the
 token string; Telltale never sees the binding.
@@ -518,8 +524,9 @@ reads at most 30 numbers above the newest listed item (2 without a token).
   case; before it the workflow-run normalizer matched the configured name
   exactly.
 - **A 403 or 429 from the new listers is `unavailable`,** whatever the
-  response says, and only a 401 is `unauthorized`. The run lister is
-  unchanged.
+  response says, and only a 401 is `unauthorized`. The run lister still
+  classifies a 403 by its headers; it no longer reads `total_count` or the
+  `Link` header.
 
 #### The one known limit
 

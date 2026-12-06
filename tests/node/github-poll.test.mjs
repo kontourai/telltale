@@ -95,7 +95,7 @@ test("normalize: refuses malformed, other-repository, stale and future runs with
   assert.equal(normalizeGitHubWorkflowRun(control, ctx).reason, "malformed_request");
 });
 
-test("step: overlap re-reads, a partial page keeps the cursor, a refused run never moves it", () => {
+test("step: a fresh run is never left out, a partial page moves the cursor on, a refused run never moves it", () => {
   const runs = { kind: "runs", runs: [workflowRun({ id: 1, updatedAt: iso(T0 - 1000) })], partial: false };
   const first = githubPollStep({ listings: [runs], cursor: undefined, repository: REPO, observedAt: T0 });
   assert.equal(first.outcome, "ok");
@@ -108,10 +108,16 @@ test("step: overlap re-reads, a partial page keeps the cursor, a refused run nev
     repository: REPO,
     observedAt: T0 + 300_000,
   });
-  assert.deepEqual(second.observations.map((o) => o.semanticKey), ["workflow_run:2:1:completed", "workflow_run:1:1:completed"]);
-  const partial = githubPollStep({ listings: [{ ...runs, partial: true }], cursor: first.cursor, repository: REPO, observedAt: T0 + 1 });
+  // A fresh valid run is never left out because of the cursor, whatever its time: the consumer dedupes on its key.
+  assert.deepEqual(second.observations.map((o) => o.semanticKey), ["workflow_run:3:1:completed", "workflow_run:2:1:completed", "workflow_run:1:1:completed"]);
+  // Only a refused row older than the cursor less the overlap is left out.
+  const stale = githubPollStep({ listings: [{ kind: "runs", runs: [workflowRun({ id: 5, updatedAt: iso(T0 - 80 * 3_600_000) })], partial: false }], cursor: first.cursor, repository: REPO, observedAt: T0 + 300_000 });
+  assert.deepEqual(stale.observations, []);
+  // A full page whose oldest run is newer than the cursor: this look may have missed runs, and the cursor moves on.
+  const fullPage = { kind: "runs", runs: [workflowRun({ id: 4, updatedAt: iso(T0) })], partial: true };
+  const partial = githubPollStep({ listings: [fullPage], cursor: first.cursor, repository: REPO, observedAt: T0 + 1 });
   assert.equal(partial.outcome, "partial");
-  assert.deepEqual(partial.cursor, first.cursor);
+  assert.equal(partial.cursor.cursorMs, T0);
   const future = githubPollStep({
     listings: [{ kind: "runs", runs: [workflowRun({ updatedAt: iso(T0 + 86_400_000) })], partial: false }],
     cursor: undefined,
@@ -227,8 +233,10 @@ test("pinned workflow files are listed separately; more than four are refused, n
 
 test("listing: bounded, never paginated, failures classified", async () => {
   const of = (response) => listGitHubWorkflowRuns({ repository: REPO, fetch: async () => response });
-  assert.equal((await of(listing([workflowRun()], { total: 50 }))).partial, true);
-  assert.equal((await of(listing([], { headers: { link: '<x>; rel="next"' } }))).partial, true);
+  // The page decides: total_count counts every run of the repository, and the Link header is not read.
+  assert.equal((await of(listing([workflowRun()], { total: 50 }))).partial, false);
+  assert.equal((await of(listing([], { headers: { link: '<x>; rel="next"' } }))).partial, false);
+  assert.equal((await listGitHubWorkflowRuns({ repository: REPO, perPage: 1, fetch: async () => listing([workflowRun()]) })).partial, true, "a full page");
   assert.equal((await of(listing([], { status: 401 }))).outcome, "unauthorized");
   assert.equal((await of(new Response("{}", { status: 403, headers: { "x-ratelimit-remaining": "0" } }))).outcome, "unavailable");
   assert.equal((await of(new Response("{}", { status: 403 }))).outcome, "unauthorized");
@@ -269,22 +277,25 @@ test("an unchanged poll writes no state, with runs in the listing or with none",
     const writes = countWrites(ctx.state);
     await collect(ctx.host, "ci");
     await ctx.clock.advance(0);
-    assert.equal(writes.count, 1, "the starting point is written");
+    // The starting point: the poll record, and a record for each run it took.
+    assert.equal(writes.count, runs.length + 1, "the starting point is written");
     await ctx.clock.advance(5 * 60_000);
     await ctx.clock.advance(5 * 60_000);
-    assert.equal(writes.count, 1, `an unchanged look wrote state (${runs.length} runs)`);
+    assert.equal(writes.count, runs.length + 1, `an unchanged look wrote state (${runs.length} runs)`);
     assert.equal(ctx.host.status("ci").state, "running");
   }
 });
 
-test("a poll that finds a new run writes once", async () => {
+test("a poll that finds a new run writes its record and the cursor it moved", async () => {
   let runs = [workflowRun()];
   const ctx = pollSetup({ runs: () => runs });
   const writes = countWrites(ctx.state);
   const { events } = await collect(ctx.host, "ci");
   await ctx.clock.advance(0);
+  const before = writes.count;
   runs = [workflowRun(), workflowRun({ id: 37423043588, updatedAt: iso(T0 + 60_000) })];
   await ctx.clock.advance(5 * 60_000);
   assert.equal(events.length, 1);
-  assert.equal(writes.count, 2);
+  assert.equal(writes.count - before, 2, "the new run's record, and the poll record with the cursor it moved");
+  assert.ok(ctx.state.keys().some((key) => key.endsWith(":run:37423043588")));
 });

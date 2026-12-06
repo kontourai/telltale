@@ -1,0 +1,373 @@
+{
+  "T0": 1793534400000,
+  "repository": "example-org/example-repo",
+  "stores": {
+    "0.1.0": {
+      "ci:91a0e33517d49794:poll": {
+        "seen": {
+          "workflow_run:2:1:completed": 1793535240000
+        },
+        "refused": {},
+        "cursor": {
+          "cursorMs": 1793535240000
+        }
+      }
+    },
+    "0.1.1": {
+      "ci:91a0e33517d49794:poll": {
+        "seen": {
+          "workflow_run:2:1:completed": 1793535240000
+        },
+        "refused": {},
+        "cursor": {
+          "cursorMs": 1793535240000
+        }
+      }
+    },
+    "0.1.2": {
+      "ci:91a0e33517d49794:poll": {
+        "seen": {
+          "workflow_run:2:1:completed": 1793535240000
+        },
+        "refused": {},
+        "cursor": {
+          "cursorMs": 1793535240000
+        }
+      }
+    }
+  },
+  "variations": [
+    {
+      "name": "no clock change: the forgotten run still on the page, a new run",
+      "start": 1200,
+      "runs": [
+        {
+          "id": 1,
+          "t": 60
+        },
+        {
+          "id": 2,
+          "t": 840
+        },
+        {
+          "id": 3,
+          "t": 1200
+        }
+      ]
+    },
+    {
+      "name": "two hours on, the forgotten run still on the page, a new run",
+      "start": 7200,
+      "runs": [
+        {
+          "id": 1,
+          "t": 60
+        },
+        {
+          "id": 2,
+          "t": 840
+        },
+        {
+          "id": 4,
+          "t": 6000
+        }
+      ]
+    },
+    {
+      "name": "the forgotten run again with a newer time",
+      "start": 1800,
+      "runs": [
+        {
+          "id": 1,
+          "t": 960
+        },
+        {
+          "id": 2,
+          "t": 840
+        }
+      ]
+    },
+    {
+      "name": "a run never seen, older than the overlap, shows up",
+      "start": 1800,
+      "runs": [
+        {
+          "id": 2,
+          "t": 840
+        },
+        {
+          "id": 50,
+          "t": 180
+        }
+      ]
+    },
+    {
+      "name": "runs at and just before the overlap boundary (cursor less ten minutes)",
+      "start": 1800,
+      "runs": [
+        {
+          "id": 51,
+          "t": 240
+        },
+        {
+          "id": 52,
+          "t": 239
+        },
+        {
+          "id": 2,
+          "t": 840
+        }
+      ]
+    },
+    {
+      "name": "the clock set back to +10 minutes",
+      "start": 600,
+      "runs": [
+        {
+          "id": 1,
+          "t": 60
+        },
+        {
+          "id": 2,
+          "t": 840
+        },
+        {
+          "id": 6,
+          "t": 540
+        }
+      ]
+    },
+    {
+      "name": "the clock set back to before the scenario",
+      "start": -10800,
+      "runs": [
+        {
+          "id": 1,
+          "t": 60
+        },
+        {
+          "id": 7,
+          "t": -12600
+        },
+        {
+          "id": 8,
+          "t": -10830
+        }
+      ]
+    },
+    {
+      "name": "the clock far forward: everything stale but one run",
+      "start": 360000,
+      "runs": [
+        {
+          "id": 1,
+          "t": 60
+        },
+        {
+          "id": 2,
+          "t": 840
+        },
+        {
+          "id": 9,
+          "t": 356400
+        }
+      ]
+    },
+    {
+      "name": "the clock at the edge of the window",
+      "start": 259500,
+      "runs": [
+        {
+          "id": 2,
+          "t": 840
+        },
+        {
+          "id": 10,
+          "t": 270
+        },
+        {
+          "id": 11,
+          "t": 300
+        }
+      ]
+    },
+    {
+      "name": "a second attempt of a delivered run, and a first attempt of a new one",
+      "start": 1500,
+      "runs": [
+        {
+          "id": 2,
+          "t": 1200,
+          "attempt": 2
+        },
+        {
+          "id": 2,
+          "t": 840
+        },
+        {
+          "id": 12,
+          "t": 1320
+        }
+      ]
+    },
+    {
+      "name": "a malformed row among fresh runs",
+      "start": 1500,
+      "runs": [
+        {
+          "id": 13,
+          "t": 1200,
+          "badSha": true
+        },
+        {
+          "id": 14,
+          "t": 1260
+        }
+      ]
+    },
+    {
+      "name": "an empty page",
+      "start": 1500,
+      "runs": []
+    },
+    {
+      "name": "several runs older than the overlap and several newer",
+      "start": 2400,
+      "runs": [
+        {
+          "id": 20,
+          "t": 120
+        },
+        {
+          "id": 21,
+          "t": 180
+        },
+        {
+          "id": 22,
+          "t": 300
+        },
+        {
+          "id": 23,
+          "t": 1800
+        },
+        {
+          "id": 1,
+          "t": 60
+        }
+      ]
+    }
+  ],
+  "oldEmits": {
+    "0.1.0": {
+      "no clock change: the forgotten run still on the page, a new run": [
+        "workflow_run:3:1:completed"
+      ],
+      "two hours on, the forgotten run still on the page, a new run": [
+        "workflow_run:4:1:completed"
+      ],
+      "the forgotten run again with a newer time": [
+        "workflow_run:1:1:completed"
+      ],
+      "a run never seen, older than the overlap, shows up": [],
+      "runs at and just before the overlap boundary (cursor less ten minutes)": [
+        "workflow_run:51:1:completed"
+      ],
+      "the clock set back to +10 minutes": [
+        "workflow_run:6:1:completed"
+      ],
+      "the clock set back to before the scenario": [],
+      "the clock far forward: everything stale but one run": [
+        "workflow_run:9:1:completed"
+      ],
+      "the clock at the edge of the window": [
+        "workflow_run:11:1:completed"
+      ],
+      "a second attempt of a delivered run, and a first attempt of a new one": [
+        "workflow_run:12:1:completed",
+        "workflow_run:2:2:completed"
+      ],
+      "a malformed row among fresh runs": [
+        "workflow_run:14:1:completed"
+      ],
+      "an empty page": [],
+      "several runs older than the overlap and several newer": [
+        "workflow_run:22:1:completed",
+        "workflow_run:23:1:completed"
+      ]
+    },
+    "0.1.1": {
+      "no clock change: the forgotten run still on the page, a new run": [
+        "workflow_run:3:1:completed"
+      ],
+      "two hours on, the forgotten run still on the page, a new run": [
+        "workflow_run:4:1:completed"
+      ],
+      "the forgotten run again with a newer time": [
+        "workflow_run:1:1:completed"
+      ],
+      "a run never seen, older than the overlap, shows up": [],
+      "runs at and just before the overlap boundary (cursor less ten minutes)": [
+        "workflow_run:51:1:completed"
+      ],
+      "the clock set back to +10 minutes": [
+        "workflow_run:6:1:completed"
+      ],
+      "the clock set back to before the scenario": [],
+      "the clock far forward: everything stale but one run": [
+        "workflow_run:9:1:completed"
+      ],
+      "the clock at the edge of the window": [
+        "workflow_run:11:1:completed"
+      ],
+      "a second attempt of a delivered run, and a first attempt of a new one": [
+        "workflow_run:12:1:completed",
+        "workflow_run:2:2:completed"
+      ],
+      "a malformed row among fresh runs": [
+        "workflow_run:14:1:completed"
+      ],
+      "an empty page": [],
+      "several runs older than the overlap and several newer": [
+        "workflow_run:22:1:completed",
+        "workflow_run:23:1:completed"
+      ]
+    },
+    "0.1.2": {
+      "no clock change: the forgotten run still on the page, a new run": [
+        "workflow_run:3:1:completed"
+      ],
+      "two hours on, the forgotten run still on the page, a new run": [
+        "workflow_run:4:1:completed"
+      ],
+      "the forgotten run again with a newer time": [
+        "workflow_run:1:1:completed"
+      ],
+      "a run never seen, older than the overlap, shows up": [],
+      "runs at and just before the overlap boundary (cursor less ten minutes)": [
+        "workflow_run:51:1:completed"
+      ],
+      "the clock set back to +10 minutes": [
+        "workflow_run:6:1:completed"
+      ],
+      "the clock set back to before the scenario": [],
+      "the clock far forward: everything stale but one run": [
+        "workflow_run:9:1:completed"
+      ],
+      "the clock at the edge of the window": [
+        "workflow_run:11:1:completed"
+      ],
+      "a second attempt of a delivered run, and a first attempt of a new one": [
+        "workflow_run:12:1:completed",
+        "workflow_run:2:2:completed"
+      ],
+      "a malformed row among fresh runs": [
+        "workflow_run:14:1:completed"
+      ],
+      "an empty page": [],
+      "several runs older than the overlap and several newer": [
+        "workflow_run:22:1:completed",
+        "workflow_run:23:1:completed"
+      ]
+    }
+  }
+}
