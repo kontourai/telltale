@@ -774,10 +774,11 @@ test("the record of every run id on the raw pages is checked before anything is 
   assert.match(source.host.status("ci").error, /stored poll state is damaged/);
   assert.deepEqual(source.state.keys().filter((k) => /:run:56$/.test(k)), [], "and nothing was recorded for it");
   // The same for a run only the old record names.
-  const old = await withRecords({ poll: { seen: { [keyOf(9)]: T0 }, refused: {}, cursor: { cursorMs: T0 } }, "run:9": "damaged" }, { listed: () => [fresh] });
+  const old = await withRecords({ poll: { seen: { [keyOf(8)]: T0, [keyOf(9)]: T0 }, refused: {}, cursor: { cursorMs: T0 } }, "run:9": "damaged" }, { listed: () => [fresh] });
   const two = await collect(old.host, "ci");
   await old.clock.advance(0);
   assert.equal(two.events.length, 0);
   assert.match(old.host.status("ci").error, /stored poll state is damaged/);
   assert.equal(old.state.get(old.state.keys().find((k) => k.endsWith(":poll"))).seen !== undefined, true, "the old record was not touched");
+  assert.deepEqual(old.state.keys().filter((k) => /:run:\d+$/.test(k)), [old.state.keys().find((k) => k.endsWith(":run:9"))], "and step 1 wrote nothing: no record for run 8 either");
 });
