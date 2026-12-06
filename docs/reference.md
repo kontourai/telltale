@@ -230,8 +230,9 @@ For workflow runs:
   Records are never deleted and never rewritten except to add an attempt:
   there is no `seen` map, no forgetting by time and no limit on how many are
   kept. **A run the source has delivered is never delivered again**, whatever
-  the clock does, however the page changes, across restarts and upgrades,
-  given a store that keeps what it is told to keep. A fresh valid run on the
+  the clock does, however the page changes, across restarts, given a store that
+  keeps what it is told to keep; across an upgrade from 0.1.0, 0.1.1 or 0.1.2 the
+  promise is the narrower one under "An older store". A fresh valid run on the
   page that has not been delivered is delivered. Within one look a key is
   handled once: when two listings hold the run, or one run with two times,
   the valid copy with the newest `updated_at` is the one.
@@ -258,26 +259,28 @@ For workflow runs:
 - **An older store.** A `poll` record with no `v` was written by 0.1.0, 0.1.1
   or 0.1.2, which forgot delivered keys below their cursor less the overlap
   while those runs could still be fresh and on the page. The first look that
-  finds one is the upgrade look: (1) every attempt in the old `seen` is carried
-  into its `run:<id>` record (safe to repeat); (2) for this one look, exactly
-  what the old version would have left out at this look is left out: a valid
-  run with no record whose newest valid copy has an `updated_at` older than
-  `max(old cursor, observedAt − maxEventAgeMs) − CURSOR_OVERLAP_MS` is recorded
-  as delivered without being emitted; an old record whose cursor has no number
-  leaves nothing out; (3) everything else on the page goes through the normal
-  path. The silent records of step 2 and the `v: 3` `poll` record are written
-  only after every emit of the look succeeded; if the look fails the `poll`
-  record stays as it was and the next look is the upgrade look again (records
-  of events that were emitted are written as in any look). From the look after
-  a successful upgrade look nothing about the old store is remembered: **an attempt the old store still remembers is never delivered again. On the first look after the upgrade the source leaves out exactly what the old version would have left out on that look. A run the old version delivered and had already forgotten can be delivered once more only where the old version itself would have delivered it again on that look (its `updated_at` changed, or the clock was set back).**
+  finds one is the upgrade look, and it does these in this order: (1) validate
+  everything (the old record, and the record of every run id on the raw pages
+  and of every old key): nothing is written before this passes; (2) carry every
+  attempt in the old `seen` into its `run:<id>` record (facts; a failure here
+  leaves the old `poll` record in place, and the next look starts again from
+  1); (3) write the `poll` record as `v: 3`, with the cursor the step computed
+  for this look: **this is the commit**, and from here on the old store is not
+  consulted again, in this look or any later one; (4) write the silent
+  records: each valid run with no record whose newest valid copy has an
+  `updated_at` older than `max(old cursor, observedAt − maxEventAgeMs) −
+  CURSOR_OVERLAP_MS` is recorded as delivered without being emitted (an old
+  record whose cursor has no number leaves nothing out); (5) deliver the rest as
+  in any look. A failure after the commit never loses a run. If a silent record's write fails, that run may be delivered once more (at-least-once). A rejected event is delivered again on a later look, by the ordinary rule: after the commit there is no upgrade look to repeat and nothing is ever recorded silently again. **An attempt the old store still remembers is never delivered again. On the first look after the upgrade, for runs that both versions admit, the source emits exactly the runs the old version would have emitted on that look.** Limits: (a) a run the old version delivered and had already forgotten, and that is absent from the page or invalid on that first look, is delivered once more if it later appears valid and fresh; nothing of the old store is kept to tell it from a run never seen. (b) A run the old version would have delivered again on that look (its `updated_at` changed, or the clock was set back) is delivered again. (c) 0.1.0 and 0.1.1 refused a repository whose configured name differs from GitHub's only by case; from 0.1.2 on such runs are admitted, so the comparison with those two versions holds for rows both admit.
 - **Damaged state stops the look**, with "the stored poll state is damaged",
   before anything is delivered: a `poll` record that is not a plain object
   with own data members of the shapes above (`v` absent, for an old record,
-  or 3; finite numbers where numbers are expected, negative and pre-epoch
+  or 3, and then with a cursor that has a finite `cursorMs`; finite numbers where numbers are expected, negative and pre-epoch
   times included; refusals that are `{ as: string, at: number }` under keys
-  that name a run; no `legacyBefore`, which no release wrote), or a `run:<id>`
-  that is not a plain array of positive safe integers in ascending order with
-  no repeat. A map is read over its own keys, so an own key named `__proto__` is
+  under keys whose run id and attempt are each a canonical positive safe
+  integer or the `invalid` of a row without one; no `legacyBefore`, which no
+  release wrote), or a `run:<id>` that is not a plain, non-empty array of
+  positive safe integers in ascending order with no repeat. A map is read over its own keys, so an own key named `__proto__` is
   seen and refused, and the old `seen` must hold only keys of the form
   `workflow_run:<id>:<attempt>:completed`, with a canonical positive safe
   integer for each. Before anything is delivered or written the `run:<id>`
@@ -297,8 +300,8 @@ For workflow runs:
   the upgrade look, not only for emitted ones. The `poll` record is written
   when the cursor is first stored, when a newly recorded attempt moves it, when
   a refusal is reported or dropped by a successful look, and on upgrade. A look
-  that delivers nothing and changes no refusal writes nothing at all, as in
-  0.1.1, on an empty page as well as on a page of known runs.
+  that delivers nothing, records nothing and changes no refusal writes nothing
+  at all, as in 0.1.1, on an empty page as well as on a page of known runs.
 - The note after a `partial` look is "the last look may have missed runs beyond
   the page"; the next complete look clears it.
 

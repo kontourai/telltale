@@ -343,8 +343,8 @@ A refusal is remembered apart from delivered runs, by reason and run time: it
 is reported once, and it never stops a later valid observation of the same
 run (a future-dated run is delivered once time catches up). The freshness
 floor is applied at each look rather than stored: the step gets the newer of the stored cursor and the bound, so a cursor that is only the moving bound is
-not written (the stored cursor plus the bound is the cursor of a model that stores the step's cursor at every look when the clock does not go back and each accepted run is recorded at its first look; after a backward clock a look may report `partial` where that model would report `ok`, and delivery is unaffected, because delivery is decided by the records), and a look that delivers nothing and changes no refusal writes
-nothing, as in 0.1.1. The cursor is written when none is stored yet or when an
+not written (the stored cursor plus the bound is the cursor of a model that stores the step's cursor at every look when the clock does not go back and each accepted run is recorded at its first look; after a backward clock a look may report `partial` where that model would report `ok`, and delivery is unaffected, because delivery is decided by the records), and a look that delivers nothing, records nothing and changes no
+refusal writes nothing, as in 0.1.1. The cursor is written when none is stored yet or when an
 accepted run moved it.
 
 **Nothing is forgotten.** Three earlier designs forgot delivered keys by time,
@@ -364,12 +364,13 @@ An older `poll` record (no `v`) forgot keys by time. Nothing can tell, after
 the fact, a run it delivered and forgot from one it never saw, so no time is
 kept for good: a time kept for good replayed the first when the clock was set
 back and swallowed the second when it showed up later. The upgrade look
-instead carries the attempts the old record still remembers into records and
-leaves out, for that one look, exactly what the old version would have left
-out at that look; the silent records and the `v: 3` record are written only
-after every emit of the look succeeded, so a failed look is repeated as an
-upgrade look. The claim is therefore narrow: **an attempt the old store still remembers is never delivered again. On the first look after the upgrade the source leaves out exactly what the old version would have left out on that look. A run the old version delivered and had already forgotten can be delivered once more only where the old version itself would have delivered it again on that look (its `updated_at` changed, or the clock was set back).** The trust model, the
-damaged-state rule and the limits are in the reference.
+validates everything, carries the attempts the old record still remembers into
+records, **commits** the `v: 3` record, writes the silent records (what the old
+version would have left out at that look), and only then delivers: committing
+before anything is emitted means a look that fails afterwards is never repeated
+as an upgrade look on a different page, where a rejected attempt or an orphaned
+silent record could suppress a run for good. A failure after the commit never loses a run. If a silent record's write fails, that run may be delivered once more (at-least-once). A rejected event is delivered again on a later look, by the ordinary rule: after the commit there is no upgrade look to repeat and nothing is ever recorded silently again. **An attempt the old store still remembers is never delivered again. On the first look after the upgrade, for runs that both versions admit, the source emits exactly the runs the old version would have emitted on that look.** Limits: (a) a run the old version delivered and had already forgotten, and that is absent from the page or invalid on that first look, is delivered once more if it later appears valid and fresh; nothing of the old store is kept to tell it from a run never seen. (b) A run the old version would have delivered again on that look (its `updated_at` changed, or the clock was set back) is delivered again. (c) 0.1.0 and 0.1.1 refused a repository whose configured name differs from GitHub's only by case; from 0.1.2 on such runs are admitted, so the comparison with those two versions holds for rows both admit. The trust model, the damaged-state rule
+and the limits are in the reference.
 
 **Divergence, on purpose:** Station's poller processes the first page inside
 the 72-hour freshness window. Pine's rule is that setting a source up reports

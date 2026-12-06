@@ -38,7 +38,16 @@ afterEach(() => {
 function liveSource({ start = T0, state, options = {}, listed, total, register = true }) {
   const context = newHost({ start, ...(state ? { options: { state } } : {}) });
   const store = state ?? context.state;
-  if (register) stores.push(store);
+  if (register) {
+    stores.push(store);
+    // Every write is checked as it happens: this version only writes what its own readers accept.
+    const set = store.set.bind(store);
+    store.set = (key, value) => {
+      if (key.endsWith(":poll")) assert.ok("current" in (storedStateReaders.checkedPoll(value) ?? {}), "a poll record this version writes is a v 3 record with a cursor");
+      else if (key.includes(":run:")) assert.ok(storedStateReaders.checkedAttempts(value).length > 0, "a run record is never empty");
+      return set(key, value);
+    };
+  }
   const fetch = async (url) => {
     const file = /\/workflows\/([^/]+)\/runs/.exec(url)?.[1];
     const runs = listed({ file, now: context.clock.now() });
@@ -397,6 +406,9 @@ for (const version of Object.keys(LEGACY.stores)) {
 
 test("upgrade: the runs the new source emits on the upgrade look are the ones the old source emits on that look, over every variation of page and clock", async () => {
   assert.ok(LEGACY.variations.length >= 10);
+  // 0.1.0 and 0.1.1 refused a run whose repository differs from the configured name only by case; from 0.1.2 on it
+  // is admitted. The comparison holds for rows both admit, so no variation uses a name that differs by case.
+  assert.ok(LEGACY.variations.every((variation) => variation.runs.every((r) => r.repository === undefined)), "every variation row is of the configured repository, spelled as configured");
   for (const version of Object.keys(LEGACY.stores)) {
     for (const variation of LEGACY.variations) {
       const state = await legacyStore(version);
@@ -422,37 +434,86 @@ test("upgrade: the same run in two listings on both sides of the old cutoff is e
   assert.deepEqual(Object.keys(source.runRecords()).sort(), ["1", "2", "98", "99"]);
 });
 
-test("upgrade: an upgrade look whose emit fails writes no silent record and no v 3, and the retried look is an upgrade look again", async () => {
-  const N = row(3, T0 + 20 * MINUTE);
+test("upgrade: the commit comes before anything is emitted: a rejected event leaves v 3 and the silent records in place, and is delivered on a later look", async () => {
+  // The upgrade look at +35m: run 1 is left out (the old version would have left it out), run 40 (+30m) is rejected.
   const state = await legacyStore("0.1.1");
   const pollKey = state.keys().find((k) => k.endsWith(":poll"));
-  const legacyRecord = structuredClone(state.get(pollKey));
-  const source = liveSource({ state, start: upgradedAt, listed: () => page(N) });
-  let rejecting = true;
+  const rows = [row(1, T0 + MINUTE), row(2, T0 + 14 * MINUTE), row(40, T0 + 30 * MINUTE)];
+  let listed = rows;
+  const source = liveSource({ state, start: T0 + 35 * MINUTE, listed: () => listed });
   const taken = [];
+  let rejecting = true;
   await source.host.subscribe("ci", (event) => {
-    if (rejecting) throw new Error("subscriber down");
+    if (rejecting && event.dedupKey === keyOf(40)) throw new Error("subscriber down");
     taken.push(event.dedupKey);
   });
   await source.clock.advance(0);
   assert.equal(source.host.status("ci").state, "failing");
-  assert.deepEqual(state.get(pollKey), legacyRecord, "the poll record stays as it was");
-  assert.deepEqual(source.runRecords(), { 2: [1] }, "only what the old record held is carried; run 1 is not recorded silently, run 3 was not taken");
+  assert.equal(source.poll().v, 3, "the commit was written before the emit");
+  assert.deepEqual(source.runRecords(), { 1: [1], 2: [1] }, "run 1 recorded silently, run 2 carried, run 40 not recorded");
+  assert.ok(!("seen" in state.get(pollKey)));
+  // The next look returns it, with another event succeeding; then half an hour on again.
   rejecting = false;
-  for (let i = 0; i < 8; i++) await source.clock.advance(30 * MINUTE);
-  assert.deepEqual(taken, [keyOf(3)], "the rejected attempt is delivered at a later look, once");
-  assert.equal(source.poll().v, 3);
-  assert.deepEqual(source.runRecords(), { 1: [1], 2: [1], 3: [1] }, "and the retried look left run 1 out, as the first would have");
+  listed = [...rows, row(41, T0 + 36 * MINUTE)];
+  for (let i = 0; i < 6; i++) await source.clock.advance(5 * MINUTE);
+  for (let i = 0; i < 3; i++) await source.clock.advance(30 * MINUTE);
+  assert.deepEqual(taken, [keyOf(40), keyOf(41)], "run 40 is delivered, once, and so is the other; run 1 never");
+  assert.equal(source.host.status("ci").state, "running");
 });
 
-test("upgrade: a store failing during the upgrade look, at any write, then retried, gives the same events and the same store", async () => {
+test("upgrade: a silent record whose write fails after the commit: that run may be delivered once more, once, and the source keeps running", async () => {
+  const state = await legacyStore("0.1.1");
+  const N = row(3, T0 + 20 * MINUTE);
+  let failing = true;
+  const set = state.set.bind(state);
+  state.set = (key, value) => {
+    if (failing && key.endsWith(":run:1")) throw new Error("store down");
+    return set(key, value);
+  };
+  const source = liveSource({ state, start: upgradedAt, listed: () => page(N) });
+  const { events } = await begin(source);
+  assert.equal(source.host.status("ci").state, "failing");
+  assert.equal(source.poll().v, 3, "the commit stands");
+  assert.deepEqual(keysOf(events), [], "nothing was emitted before the failure");
+  failing = false;
+  for (let i = 0; i < 8; i++) await source.clock.advance(30 * MINUTE);
+  assert.deepEqual(keysOf(events).sort(), [keyOf(1), keyOf(3)], "run 1 is delivered once more (at least once), run 3 once; nothing twice");
+  assert.equal(source.host.status("ci").state, "running");
+});
+
+test("upgrade: the commit write itself fails: nothing silent was written, the old record is intact, and the next look is a full upgrade look", async () => {
+  const state = await legacyStore("0.1.1");
+  const pollKey = state.keys().find((k) => k.endsWith(":poll"));
+  const legacyRecord = structuredClone(state.get(pollKey));
+  const N = row(3, T0 + 20 * MINUTE);
+  let failing = true;
+  const set = state.set.bind(state);
+  state.set = (key, value) => {
+    if (failing && key === pollKey) throw new Error("store down");
+    return set(key, value);
+  };
+  const source = liveSource({ state, start: upgradedAt, listed: () => page(N) });
+  const { events } = await begin(source);
+  assert.equal(source.host.status("ci").state, "failing");
+  assert.deepEqual(state.get(pollKey), legacyRecord, "the old record is intact");
+  assert.deepEqual(source.runRecords(), { 2: [1] }, "only the carried attempt; no silent record");
+  assert.equal(events.length, 0);
+  failing = false;
+  for (let i = 0; i < 8; i++) await source.clock.advance(30 * MINUTE);
+  assert.deepEqual(keysOf(events), [keyOf(3)], "a full upgrade look: run 1 left out, run 3 delivered once");
+  assert.deepEqual(source.runRecords(), { 1: [1], 2: [1], 3: [1] });
+  assert.equal(source.poll().v, 3);
+});
+
+test("upgrade: a store failing during the upgrade look, at each write, then retried: the same store, and an event at most once more where a write failed after an emit or a silent record", async () => {
   const N = row(3, T0 + 20 * MINUTE);
   const snapshot = (state) => Object.fromEntries(state.keys().sort().map((k) => [k.replace(/^.*:(poll|run:\d+)$/, "$1"), state.get(k)]));
   const reference = liveSource({ state: await legacyStore("0.1.1"), start: upgradedAt, listed: () => page(N) });
   const base = await begin(reference);
   await reference.clock.advance(30 * MINUTE);
-  // The writes of the upgrade look, in order: run 2 (carried), run 3 (after its emit), run 1 (silent), the poll record.
-  for (const failOn of [1, 3, 4]) {
+  // The writes of the upgrade look, in order: run 2 (carried), the poll record (the commit), run 1 (silent), run 3 (after its emit).
+  const expected = { 1: [keyOf(3)], 2: [keyOf(3)], 3: [keyOf(1), keyOf(3)] };
+  for (const failOn of [1, 2, 3]) {
     const state = await legacyStore("0.1.1");
     let writes = 0;
     const set = state.set.bind(state);
@@ -464,13 +525,28 @@ test("upgrade: a store failing during the upgrade look, at any write, then retri
     const { events } = await begin(source);
     assert.equal(source.host.status("ci").state, "failing", `write ${failOn}`);
     for (let i = 0; i < 8; i++) await source.clock.advance(30 * MINUTE);
-    assert.deepEqual(keysOf(events), keysOf(base.events), `write ${failOn}: the same events, each once`);
+    assert.deepEqual(keysOf(events).sort(), expected[failOn], `write ${failOn}`);
     assert.equal(source.host.status("ci").state, "running", `write ${failOn}`);
     const [a, b] = [snapshot(state), snapshot(reference.state)];
     delete a.poll.cursor;
     delete b.poll.cursor;
     assert.deepEqual(a, b, `write ${failOn}: the same store`);
   }
+  assert.deepEqual(keysOf(base.events), [keyOf(3)]);
+});
+
+test("limit (a): a run the old version delivered and forgot, absent from the page at the upgrade look, is delivered once more when it later appears valid and fresh", async () => {
+  // Pinned on purpose: nothing of the old store is kept to tell run 1 from a run never seen.
+  const state = await legacyStore("0.1.1");
+  let listed = [row(2, T0 + 14 * MINUTE)];
+  const source = liveSource({ state, start: upgradedAt, listed: () => listed });
+  const { events } = await begin(source);
+  assert.deepEqual(keysOf(events), [], "run 1 was not on the page at the upgrade look");
+  listed = [row(1, T0 + MINUTE), row(2, T0 + 14 * MINUTE)];
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(keysOf(events), [keyOf(1)], "it is delivered once more");
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(keysOf(events), [keyOf(1)], "and only once more");
 });
 
 test("upgrade: an old record whose cursor has no number has nothing to leave out (a limit carried over from the old versions)", async () => {
@@ -538,6 +614,11 @@ test("damaged state stops the look before anything is delivered", async () => {
     "a seen key with a run id beyond the safe range": poll({ seen: { "workflow_run:9007199254740993:1:completed": 5 }, refused: {}, cursor: { cursorMs: T0 } }),
     "refused with an own key named __proto__": poll({ ...ok, refused: JSON.parse('{"__proto__": {"as": "x", "at": 1}}') }),
     "refused under a key that names no run": poll({ ...ok, refused: { "not a key": { as: "x", at: 1 } } }),
+    "refused under a key with a run id beyond the safe range": poll({ ...ok, refused: { "workflow_run:9007199254740993:1:completed": { as: "x", at: 1 } } }),
+    "refused under a key with an attempt beyond the safe range": poll({ ...ok, refused: { "workflow_run:1:9007199254740993:completed": { as: "x", at: 1 } } }),
+    "refused under a key with a leading zero": poll({ ...ok, refused: { "workflow_run:01:1:completed": { as: "x", at: 1 } } }),
+    "a record with no cursor": poll({ v: 3, refused: {} }),
+    "a run record that is empty": { poll: ok, "run:7": [] },
     "an old record with a null seen time": poll({ seen: { [keyOf(1)]: null }, refused: {}, cursor: { cursorMs: T0 } }),
     "an old record with a seen key that is no run": poll({ seen: { "workflow_run:x:1:completed": 5 }, refused: {}, cursor: { cursorMs: T0 } }),
     "an old record with seen as a Map": poll({ seen: new Map(), refused: {} }),
@@ -717,19 +798,24 @@ test("the step gets the newer of the stored cursor and the freshness bound at ev
 
 // ---- fix round 1 ---------------------------------------------------------------------------------------
 
-test("refusals are committed only by a look in which every emit succeeded: ten failed looks, each with a different malformed row, leave the stored refused as it was", async () => {
-  const N = row(1, T0 + 2 * MINUTE);
+test("refusals are committed only by a look in which every emit succeeds: ten failed looks, each with a different malformed row before the rejected event, leave the stored record as it was", async () => {
+  const N = row(1, T0 + 5 * MINUTE);
   let looks = 0;
   const listed = () => {
     looks++;
-    return looks === 1 ? [] : [N, { ...row(100 + looks, T0 + 3 * MINUTE), head_sha: "bad" }];
+    // The malformed row is older than the event, so it is handled (and reported) before the event is rejected.
+    return looks === 1 ? [] : [{ ...row(100 + looks, T0 + 3 * MINUTE), head_sha: "bad" }, N];
   };
   const source = liveSource({ listed, start: T0 + 10 * MINUTE });
   const taken = [];
+  const reported = [];
   let rejecting = false;
-  await source.host.subscribe("ci", (event) => {
-    if (rejecting) throw new Error("subscriber down");
-    taken.push(event.dedupKey);
+  await source.host.subscribe("ci", {
+    event: (event) => {
+      if (rejecting) throw new Error("subscriber down");
+      taken.push(event.dedupKey);
+    },
+    refusal: (refusal) => void reported.push(refusal.dedupKey),
   });
   await source.clock.advance(0);
   const before = JSON.stringify(source.poll());
@@ -737,7 +823,8 @@ test("refusals are committed only by a look in which every emit succeeded: ten f
   for (let i = 0; i < 10; i++) await source.clock.advance(HOUR);
   assert.ok(looks >= 11, `ten more looks happened (${looks})`);
   assert.equal(source.host.status("ci").state, "failing");
-  assert.equal(JSON.stringify(source.poll()), before, "the stored record is exactly what it was");
+  assert.ok(new Set(reported).size >= 10, "each malformed row was reported to the subscriber before the event was rejected");
+  assert.equal(JSON.stringify(source.poll()), before, "and the stored record is exactly what it was");
   assert.deepEqual(Object.keys(source.poll().refused), [], "no refusal accumulated");
   rejecting = false;
   for (let i = 0; i < 4; i++) await source.clock.advance(HOUR);
