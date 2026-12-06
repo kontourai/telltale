@@ -1,6 +1,6 @@
 {
   "name": "@kontourai/telltale",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Kontour's event actor: typed event sources (webhook, GitHub poll, folder) that stamp trust from where an event entered, never from what it says, and emit one normalized event. It reports; it never starts work.",
   "license": "Apache-2.0",
   "repository": {
