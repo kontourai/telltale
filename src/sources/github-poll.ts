@@ -61,8 +61,6 @@ const MAX_PER_PAGE = 30;
 const REQUEST_DEADLINE_MS = 10_000;
 const MIN_INTERVAL_MS = 60_000;
 const MAX_INTERVAL_MS = 86_400_000;
-/** Bound on remembered run keys; refused at max+1 rather than silently forgetting. */
-const MAX_SEEN = 50_000;
 
 const HEAD_SHA = /^[0-9a-f]{40}$/;
 const POSITIVE_INTEGER = /^[1-9][0-9]{0,15}$/;
@@ -243,6 +241,7 @@ export function normalizeGitHubWorkflowRun(
 }
 
 export type GitHubWorkflowRunListing =
+  /** `partial`: the page is full, so runs older than it may exist; `githubPollStep` decides whether that matters. */
   | Readonly<{ kind: "runs"; runs: readonly unknown[]; partial: boolean }>
   | Readonly<{ kind: "failed"; outcome: "unauthorized" | "unavailable"; detail: string }>;
 
@@ -250,7 +249,9 @@ export type GitHubFetch = (input: string, init: RequestInit) => Promise<Response
 
 /**
  * One page of completed workflow runs, bounded in size and time. Never
- * paginates: a response that advertises more runs is `partial`. A redirect,
+ * paginates: a full page (as many runs as were asked for) is `partial`, a
+ * shorter one is not; the response's `total_count` and `Link` header are not
+ * read, because `total_count` counts every run of the repository, not the page. A redirect,
  * an oversized or malformed response, or a timeout is `unavailable`; 401, and
  * a 403 that is not a rate limit, are `unauthorized`. The token is sent only
  * to api.github.com and never appears in the result.
@@ -315,11 +316,10 @@ export async function listGitHubWorkflowRuns(input: {
       return failed("unavailable", "GitHub response was not JSON");
     }
     const runs = isRecord(value) ? value.workflow_runs : undefined;
-    const total = isRecord(value) ? value.total_count : undefined;
-    if (!Array.isArray(runs) || runs.length > perPage || !Number.isSafeInteger(total) || (total as number) < runs.length) {
+    if (!Array.isArray(runs) || runs.length > perPage) {
       return failed("unavailable", "GitHub workflow run response was incomplete");
     }
-    return { kind: "runs", runs, partial: (total as number) > runs.length || /rel="next"/.test(response.headers.get("link") ?? "") };
+    return { kind: "runs", runs, partial: runs.length === perPage };
   } catch (error) {
     return failed("unavailable", error instanceof Error && error.name === "TimeoutError" ? "GitHub request timed out" : "GitHub request failed");
   }
@@ -335,21 +335,42 @@ export type GitHubPollObservation = GitHubRunNormalization;
 
 export interface GitHubPollStep {
   outcome: "ok" | "partial" | "unauthorized" | "unavailable";
-  /** Runs inside the window, oldest first. Includes re-reads inside the overlap. */
+  /** Every valid fresh run on the page, and the refused rows the cursor has not passed, oldest first. */
   observations: GitHubPollObservation[];
-  /** The cursor to keep. Unchanged on a failed or partial poll. */
+  /**
+   * The cursor to keep: after every look that did not fail, `partial` or not,
+   * the newest of the previous cursor, the newest accepted run and the
+   * freshness bound. A number, and never lower than before. Unchanged on a
+   * failed look.
+   */
   cursor: GitHubPollCursor;
 }
 
 /**
  * The pure part of one poll: given the listings and the previous cursor,
- * which runs are in the window and where the cursor goes next.
+ * which runs to look at and where the cursor goes next.
  *
- * Runs older than `cursor - CURSOR_OVERLAP_MS` are skipped; runs inside the
- * overlap are returned again (the consumer dedupes on their key). A complete
- * response advances the cursor to the newest accepted run, and never trails
- * the freshness bound, so a run already too old is refused once, not on every
- * poll. A partial or failed response keeps the cursor.
+ * A page is the newest-created completed runs, and the cursor is a time on
+ * `updated_at`, so a fresh run can show up late with a time before the cursor
+ * (an older run exposed by a deletion, one that finished after a newer one).
+ * The cursor therefore never hides a fresh run: every valid run on the page
+ * inside the freshness bound is returned as an `event` observation, every look
+ * it is there, and the consumer decides on its key whether it is new. Dedupe on
+ * the key for as long as you can. The cursor leaves out only a refused row
+ * (stale, malformed, another repository) older than `cursor - CURSOR_OVERLAP_MS`,
+ * so it is not refused on every poll.
+ *
+ * After every look that did not fail the cursor is the newest of the previous
+ * cursor, the newest accepted run and `observedAt - maxEventAgeMs`: store it
+ * after `ok` and after `partial`. A refused run never moves it. A failed look
+ * keeps it.
+ *
+ * `partial` describes this look only: some page is full and its oldest run is
+ * newer than both the previous cursor and the freshness bound, so fresh runs
+ * the poll has not seen may lie beyond the page. The cursor moves on anyway:
+ * holding it only repeated `partial`. Any other listing is complete,
+ * including the first poll of an established repository (a full page that
+ * reaches past the bound).
  */
 export function githubPollStep(input: {
   listings: readonly GitHubWorkflowRunListing[];
@@ -369,21 +390,27 @@ export function githubPollStep(input: {
   };
   // Oldest first, so a consumer opening an episode opens it on the first failing run.
   const runs = input.listings.flatMap((l) => (l.kind === "runs" ? l.runs : [])).sort((a, b) => updatedAtOf(a) - updatedAtOf(b));
-  const cutoff = previous.cursorMs === undefined ? Number.NEGATIVE_INFINITY : previous.cursorMs - CURSOR_OVERLAP_MS;
+  const skipBelow = previous.cursorMs === undefined ? Number.NEGATIVE_INFINITY : previous.cursorMs - CURSOR_OVERLAP_MS;
   const observations: GitHubPollObservation[] = [];
   let newest = Number.NEGATIVE_INFINITY;
   for (const run of runs) {
     const n = normalizeGitHubWorkflowRun(run, { repository: input.repository, receivedAt: input.observedAt, maxEventAgeMs });
-    if (n.updatedAtMs !== undefined && n.updatedAtMs < cutoff) continue;
+    // A fresh, valid run is never left out: only a refused row the cursor has passed.
+    if (n.kind === "refused" && n.updatedAtMs !== undefined && n.updatedAtMs < skipBelow) continue;
     observations.push(n);
     // A refused (e.g. future-dated) run never moves the cursor.
     if (n.kind === "event") newest = Math.max(newest, n.updatedAtMs);
   }
-  const partial = input.listings.some((l) => l.kind === "runs" && l.partial);
+  // A page that may hold more leaves unseen runs beyond it only while its oldest run is
+  // newer than everything already settled: the cursor, and the freshness bound, below
+  // which a run is refused as stale anyway.
+  const settled = Math.max(previous.cursorMs ?? Number.NEGATIVE_INFINITY, input.observedAt - maxEventAgeMs);
+  const reachesBack = (l: GitHubWorkflowRunListing) => l.kind === "runs" && Math.min(...l.runs.map(updatedAtOf)) <= settled;
+  const partial = input.listings.some((l) => l.kind === "runs" && l.partial && !reachesBack(l));
   return {
     outcome: partial ? "partial" : "ok",
     observations,
-    cursor: partial ? previous : { cursorMs: Math.max(newest, input.observedAt - maxEventAgeMs) },
+    cursor: { cursorMs: Math.max(settled, newest) },
   };
 }
 
@@ -1424,17 +1451,299 @@ export interface GitHubPollBindings {
   [key: string]: unknown;
 }
 
-interface PollMemory {
+/**
+ * What the run source remembers, and where. A delivered run is recorded for
+ * good under its own state key, `run:<id>`, whose value is the ascending list of
+ * the attempts delivered: nothing is ever forgotten, so no sequence of clocks,
+ * pages or restarts can make the source deliver a run it has delivered. The
+ * `poll` record holds only what is bounded by one page: the cursor, the
+ * refusals already reported for rows on the last page, and `legacyBefore`.
+ *
+ * Trust model: GitHub's API is trusted for what it reports; the untrusted
+ * party is a fork's owner or an outside contributor, who choose the strings
+ * GitHub passes through. Input is parsed JSON. Stored state is written by this
+ * library into the consumer's own store: a damaged record stops the source
+ * rather than cause a repeat, but an in-process caller handing in getters or
+ * proxies is not an attacker.
+ */
+interface PollRecord {
+  v: 3;
+  /** The step's cursor, stored after every look that did not fail. */
   cursor?: GitHubPollCursor;
-  /** Keys already delivered (or taken as the starting point), with their run time, so the overlap re-read stays quiet. */
-  seen: Record<string, number>;
   /**
    * Refusals already reported, by key: what was refused (reason and run time)
-   * and when to forget it. Kept apart from `seen`: a refused observation must
-   * not stop a later valid one of the same run (a future-dated run that time
-   * catches up with) from being delivered.
+   * and the run time. Kept while the key is on a listing of the look, dropped
+   * when it is on none. Apart from the delivery records: a refused observation
+   * must not stop a later valid one of the same run (a future-dated run that
+   * time catches up with) from being delivered.
    */
-  refused?: Record<string, { as: string; at: number }>;
+  refused: Record<string, { as: string; at: number }>;
+  /**
+   * Set when a record of 0.1.0, 0.1.1 or 0.1.2 was upgraded, from its cursor
+   * less the overlap, and kept for good. Those versions forgot delivered keys
+   * below it while the runs could still be fresh and on the page, so a valid
+   * run on the page with no record whose newest copy is older than this is
+   * taken as delivered, without being emitted.
+   */
+  legacyBefore?: number;
+}
+
+/** What 0.1.0, 0.1.1 and 0.1.2 stored under `poll`: keys delivered, forgotten by time. */
+interface LegacyPollRecord {
+  cursor?: GitHubPollCursor;
+  seen: Record<string, number>;
+  refused: Record<string, { as: string; at: number }>;
+}
+
+const DAMAGED_STATE = "the stored poll state is damaged; clear its state to start again";
+const isFiniteTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const runRecordKey = (id: string) => `run:${id}`;
+const RUN_KEY = /^workflow_run:([1-9][0-9]{0,15}):([1-9][0-9]{0,15}):completed$/;
+
+/** The run id and attempt a semantic key names, or undefined for a row that has none (an invalid id or attempt). */
+function parseRunKey(key: string): { id: string; attempt: number } | undefined {
+  const match = RUN_KEY.exec(key);
+  return match ? { id: match[1] as string, attempt: Number(match[2]) } : undefined;
+}
+
+/**
+ * A plain object's own members, or undefined: not an object, a proxy, an array,
+ * a class instance (a Map included), a member that is a getter, not enumerable
+ * or a symbol, or a name outside `allowed`.
+ */
+function ownMembers(value: unknown, allowed: readonly string[]): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || types.isProxy(value) || Array.isArray(value)) return undefined;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return undefined;
+  const members: Record<string, unknown> = {};
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string" || !allowed.includes(key)) return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor === undefined || !("value" in descriptor) || descriptor.enumerable !== true) return undefined;
+    members[key] = descriptor.value;
+  }
+  return members;
+}
+
+/** The members of a map whose values are all of one shape: own data members, any names. */
+function ownEntries(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || types.isProxy(value) || Array.isArray(value)) return undefined;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return undefined;
+  const entries: Record<string, unknown> = {};
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string") return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor === undefined || !("value" in descriptor) || descriptor.enumerable !== true) return undefined;
+    entries[key] = descriptor.value;
+  }
+  return entries;
+}
+
+function checkedRefused(value: unknown): PollRecord["refused"] | undefined {
+  const entries = ownEntries(value);
+  if (entries === undefined) return undefined;
+  const refused: PollRecord["refused"] = {};
+  for (const [key, entry] of Object.entries(entries)) {
+    const members = ownMembers(entry, ["as", "at"]);
+    if (members === undefined || typeof members.as !== "string" || !isFiniteTime(members.at)) return undefined;
+    refused[key] = { as: members.as, at: members.at };
+  }
+  return refused;
+}
+
+/**
+ * The stored `poll` record, checked in full before anything is delivered. A
+ * record with no `v` is one of 0.1.0, 0.1.1 or 0.1.2 (`{ seen, refused, cursor }`);
+ * this version's is `{ v: 3, cursor, refused, legacyBefore? }`. Anything else is
+ * damaged and stops the look: a record read wrongly would let a run through
+ * again. Times are any finite number: the clock is injectable and may read
+ * before 1970.
+ */
+function checkedPoll(loaded: unknown): { legacy: LegacyPollRecord } | { current: PollRecord } | undefined {
+  if (loaded === undefined) return undefined;
+  const damaged = () => new SourceError(DAMAGED_STATE);
+  const legacy = ownMembers(loaded, ["seen", "refused", "cursor"]);
+  if (legacy !== undefined && !Object.hasOwn(legacy, "v")) {
+    const seen = ownEntries(legacy.seen);
+    if (seen === undefined || !Object.entries(seen).every(([key, at]) => RUN_KEY.test(key) && isFiniteTime(at))) throw damaged();
+    const refused = legacy.refused === undefined ? {} : checkedRefused(legacy.refused);
+    if (refused === undefined) throw damaged();
+    let cursor: GitHubPollCursor | undefined;
+    if (legacy.cursor !== undefined) {
+      const members = ownMembers(legacy.cursor, ["cursorMs"]);
+      if (members === undefined || (Object.hasOwn(members, "cursorMs") && !isFiniteTime(members.cursorMs))) throw damaged();
+      cursor = members.cursorMs === undefined ? {} : { cursorMs: members.cursorMs as number };
+    }
+    return { legacy: { ...(cursor ? { cursor } : {}), seen: Object.fromEntries(Object.entries(seen).map(([k, v]) => [k, v as number])), refused } };
+  }
+  const members = ownMembers(loaded, ["v", "cursor", "refused", "legacyBefore"]);
+  if (members === undefined || members.v !== 3) throw damaged();
+  const refused = checkedRefused(members.refused);
+  if (refused === undefined) throw damaged();
+  if (Object.hasOwn(members, "legacyBefore") && !isFiniteTime(members.legacyBefore)) throw damaged();
+  let cursor: GitHubPollCursor | undefined;
+  if (members.cursor !== undefined) {
+    const held = ownMembers(members.cursor, ["cursorMs"]);
+    if (held === undefined || !isFiniteTime(held.cursorMs)) throw damaged();
+    cursor = { cursorMs: held.cursorMs };
+  }
+  return {
+    current: { v: 3, ...(cursor ? { cursor } : {}), refused, ...(members.legacyBefore === undefined ? {} : { legacyBefore: members.legacyBefore as number }) },
+  };
+}
+
+/** A `run:<id>` value: a plain array of positive safe integers, ascending, with no repeat. */
+function checkedAttempts(value: unknown): number[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || types.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype || Object.keys(value).length !== value.length) {
+    throw new SourceError(DAMAGED_STATE);
+  }
+  let last = 0;
+  for (const attempt of value) {
+    if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt <= last) throw new SourceError(DAMAGED_STATE);
+    last = attempt;
+  }
+  return [...value] as number[];
+}
+
+/** The key GitHub's run row has, the normalizer's: rows without a valid id or attempt share one. */
+const runRowKey = (run: unknown) =>
+  workflowRunSemanticKey(decimalId(isRecord(run) ? run.id : undefined) ?? "invalid", decimalId(isRecord(run) ? run.run_attempt : undefined) ?? "invalid");
+
+/**
+ * One observation per key: when the listings hold a run twice (a pinned workflow
+ * file and the whole repository, or one run with two times) the valid copy with
+ * the newest `updated_at` is the one, and a refusal only stands when no copy is valid.
+ */
+function onePerKey(observations: readonly GitHubPollObservation[]): GitHubPollObservation[] {
+  const chosen = new Map<string, GitHubPollObservation>();
+  for (const obs of observations) {
+    const held = chosen.get(obs.semanticKey);
+    const newer = (obs.updatedAtMs ?? Number.NEGATIVE_INFINITY) > (held?.updatedAtMs ?? Number.NEGATIVE_INFINITY);
+    if (held === undefined || (obs.kind === "event" && (held.kind === "refused" || newer)) || (obs.kind === "refused" && held.kind === "refused" && newer)) {
+      chosen.set(obs.semanticKey, obs);
+    }
+  }
+  return [...chosen.values()].sort((a, b) => (a.updatedAtMs ?? Number.POSITIVE_INFINITY) - (b.updatedAtMs ?? Number.POSITIVE_INFINITY));
+}
+
+/**
+ * One look at the workflow runs of a repository: the listings, the step, and
+ * delivery against the records. The run source's whole memory is described at
+ * {@link PollRecord}.
+ *
+ * Delivery is at least once. A run is recorded after its event was taken by
+ * every subscriber: one that rejects it leaves no record, and the run is
+ * delivered again at the next look, while the records of runs already
+ * delivered in this look are written before the failure goes on.
+ */
+function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, files: readonly (string | undefined)[], maxEventAgeMs: number) {
+  return async (signal: AbortSignal): Promise<void> => {
+    const listings: GitHubWorkflowRunListing[] = [];
+    for (const workflowFile of files) {
+      listings.push(
+        await listGitHubWorkflowRuns({
+          repository: o.repository,
+          ...(workflowFile ? { workflowFile } : {}),
+          ...(o.token ? { token: o.token } : {}),
+          signal,
+          ...(api.bindings.fetch ? { fetch: api.bindings.fetch } : {}),
+        }),
+      );
+      if (signal.aborted) return;
+    }
+    const observedAt = api.clock.now();
+    const stored = checkedPoll(await api.state.get("poll"));
+    const step = githubPollStep({ listings, cursor: stored === undefined ? undefined : "legacy" in stored ? stored.legacy.cursor : stored.current.cursor, repository: o.repository, observedAt, maxEventAgeMs });
+    // A look that fails changes nothing and forgets nothing.
+    if (step.outcome === "unauthorized" || step.outcome === "unavailable") {
+      throw new SourceError(step.outcome === "unauthorized" ? "GitHub did not accept the credential" : "GitHub was unavailable");
+    }
+
+    const attemptsOf = new Map<string, number[]>();
+    const load = async (id: string) => {
+      let held = attemptsOf.get(id);
+      if (held === undefined) attemptsOf.set(id, (held = checkedAttempts(await api.state.get(runRecordKey(id)))));
+      return held;
+    };
+    const remember = async (id: string, attempts: readonly number[]) => {
+      const held = await load(id);
+      const merged = [...new Set([...held, ...attempts])].sort((a, b) => a - b);
+      if (merged.length === held.length) return;
+      await api.state.set(runRecordKey(id), merged);
+      attemptsOf.set(id, merged);
+    };
+
+    // An older record: each step is safe to repeat if a later one fails.
+    let record: PollRecord;
+    if (stored !== undefined && "legacy" in stored) {
+      const old = stored.legacy;
+      // (a) the keys it still held become records,
+      const ids = new Map<string, number[]>();
+      for (const key of Object.keys(old.seen)) {
+        const parsed = parseRunKey(key) as { id: string; attempt: number };
+        ids.set(parsed.id, [...(ids.get(parsed.id) ?? []), parsed.attempt]);
+      }
+      for (const [id, attempts] of ids) await remember(id, attempts);
+      // (b) and what it forgot is covered by `legacyBefore`, kept for good,
+      const cursorMs = old.cursor?.cursorMs;
+      record = {
+        v: 3,
+        ...(cursorMs === undefined ? {} : { cursor: { cursorMs } }),
+        refused: old.refused,
+        ...(cursorMs === undefined ? {} : { legacyBefore: cursorMs - CURSOR_OVERLAP_MS }),
+      };
+      // (c) and only then is the record this version's.
+      await api.state.set("poll", record);
+    } else {
+      record = stored === undefined ? { v: 3, refused: {} } : { ...stored.current, refused: { ...stored.current.refused } };
+    }
+    const first = stored === undefined;
+    const written = JSON.stringify(record);
+
+    const chosen = onePerKey(step.observations);
+    // Every record the look needs is read, and checked, before anything is delivered.
+    for (const obs of chosen) {
+      const parsed = parseRunKey(obs.semanticKey);
+      if (parsed) await load(parsed.id);
+    }
+    const baseline = first && !o.backfill;
+    let failure: { error: unknown } | undefined;
+    try {
+      for (const obs of chosen) {
+        const parsed = parseRunKey(obs.semanticKey);
+        // Delivered: nothing, whatever the row says now (a newer time, a bad SHA, a stale run).
+        if (parsed && (attemptsOf.get(parsed.id) ?? []).includes(parsed.attempt)) continue;
+        if (obs.kind === "refused") {
+          // The same refusal (same reason, same run time) is reported once.
+          const as = `${obs.reason}:${obs.updatedAtMs ?? ""}`;
+          if (record.refused[obs.semanticKey]?.as === as) continue;
+          if (!baseline) await api.refuse(obs.reason, { dedupKey: obs.semanticKey });
+          record.refused[obs.semanticKey] = { as, at: obs.updatedAtMs ?? observedAt };
+          continue;
+        }
+        const passedOver = baseline || (record.legacyBefore !== undefined && obs.updatedAtMs < record.legacyBefore);
+        if (!passedOver) {
+          await api.emit(WORKFLOW_RUN_COMPLETED, obs.fields, { dedupKey: obs.semanticKey, occurredAt: obs.updatedAtMs });
+        }
+        if (parsed) await remember(parsed.id, [parsed.attempt]);
+        delete record.refused[obs.semanticKey];
+      }
+    } catch (error) {
+      failure = { error };
+    }
+    if (failure === undefined) {
+      // The cursor is the step's, after every look that did not fail; a refusal is kept
+      // only while its key is on a listing of this look. No time is involved.
+      record.cursor = step.cursor;
+      const onPage = new Set(listings.flatMap((l) => (l.kind === "runs" ? l.runs.map(runRowKey) : [])));
+      for (const key of Object.keys(record.refused)) if (!onPage.has(key)) delete record.refused[key];
+    }
+    if (first || JSON.stringify(record) !== written) await api.state.set("poll", record);
+    if (failure !== undefined) throw failure.error;
+    api.status(step.outcome === "partial" ? "the last look may have missed runs beyond the page" : "");
+  };
 }
 
 /** The `reports` option's values for the resources reported when opened. */
@@ -1603,72 +1912,9 @@ export const githubPollSourceType: SourceType<GitHubPollBindings> = {
       api.poll(o.every, createdLook(api, o, CREATED_REPORTS[o.reports]));
       return;
     }
-    api.poll(o.every, async (signal) => {
-      const listings: GitHubWorkflowRunListing[] = [];
-      for (const workflowFile of files) {
-        listings.push(
-          await listGitHubWorkflowRuns({
-            repository: o.repository,
-            ...(workflowFile ? { workflowFile } : {}),
-            ...(o.token ? { token: o.token } : {}),
-            signal,
-            ...(api.bindings.fetch ? { fetch: api.bindings.fetch } : {}),
-          }),
-        );
-        if (signal.aborted) return;
-      }
-      const observedAt = api.clock.now();
-      const loaded = await api.state.get<PollMemory>("poll");
-      const memory: PollMemory = loaded ?? { seen: {} };
-      const refused = (memory.refused ??= {});
-      const before = loaded === undefined ? undefined : JSON.stringify(memory);
-      // The freshness floor moves with the clock. It is applied here, at every
-      // look, rather than stored, so a look that found nothing new writes nothing.
-      const floor = observedAt - maxEventAgeMs;
-      const cursor = memory.cursor === undefined ? undefined : { cursorMs: Math.max(memory.cursor.cursorMs ?? Number.NEGATIVE_INFINITY, floor) };
-      const step = githubPollStep({ listings, cursor, repository: o.repository, observedAt, maxEventAgeMs });
-      if (step.outcome === "unauthorized" || step.outcome === "unavailable") {
-        throw new SourceError(step.outcome === "unauthorized" ? "GitHub did not accept the credential" : "GitHub was unavailable");
-      }
-      const baseline = memory.cursor === undefined && !o.backfill;
-      try {
-        for (const obs of step.observations) {
-          if (memory.seen[obs.semanticKey] !== undefined) continue;
-          if (obs.kind === "refused") {
-            // The same refusal (same reason, same run time) is reported once.
-            const as = `${obs.reason}:${obs.updatedAtMs ?? ""}`;
-            if (refused[obs.semanticKey]?.as === as) continue;
-            if (!baseline) await api.refuse(obs.reason, { dedupKey: obs.semanticKey });
-            refused[obs.semanticKey] = { as, at: obs.updatedAtMs ?? observedAt };
-            continue;
-          }
-          if (!baseline) {
-            await api.emit(WORKFLOW_RUN_COMPLETED, obs.fields, {
-              dedupKey: obs.semanticKey,
-              occurredAt: obs.updatedAtMs,
-            });
-          }
-          memory.seen[obs.semanticKey] = obs.updatedAtMs;
-          delete refused[obs.semanticKey];
-        }
-        // Only a poll whose every observation was taken moves the cursor, and
-        // only past the floor: the floor alone is not news.
-        const next = step.cursor;
-        const floorOnly = memory.cursor !== undefined && (next.cursorMs === undefined || next.cursorMs <= floor);
-        if (!floorOnly) memory.cursor = next;
-      } finally {
-        // Forget what the cursor has passed, and anything older than the freshness window:
-        // such a run is refused as stale, and a page of newest runs does not bring it back.
-        const forgetBelow = Math.max(memory.cursor?.cursorMs ?? Number.NEGATIVE_INFINITY, floor) - CURSOR_OVERLAP_MS;
-        for (const [k, at] of Object.entries(memory.seen)) if (at < forgetBelow) delete memory.seen[k];
-        for (const [k, r] of Object.entries(refused)) if (r.at < forgetBelow) delete refused[k];
-        // An unchanged look writes nothing.
-        if (before === undefined || JSON.stringify(memory) !== before) await api.state.set("poll", memory);
-      }
-      if (Object.keys(memory.seen).length + Object.keys(refused).length > MAX_SEEN) {
-        throw new SourceError(`more than ${MAX_SEEN} runs remembered inside the freshness window; pin workflowFiles`);
-      }
-      api.status(step.outcome === "partial" ? "last look saw a partial page" : "");
-    });
+    api.poll(o.every, runsLook(api, o, files, maxEventAgeMs));
   },
 };
+
+/** The readers of what the run source stores, for the tests that every record it writes passes its own reader. Not public API: the index does not export them. */
+export const storedStateReaders = { checkedPoll, checkedAttempts };

@@ -319,12 +319,21 @@ Three layers so Station can adopt the part it needs:
   `workflow_run:<id>:<attempt>:completed`, identical for poll and push.
 - `listGitHubWorkflowRuns`: one page, never paginated, 1 MiB and 10 s bounds,
   redirects refused, 401 / non-rate-limit 403 as `unauthorized`, everything
-  else `unavailable`; `partial` when more runs exist.
-- `githubPollStep`: pure cursor arithmetic. Skips runs older than
-  `cursor − 10 min`, re-returns the overlap, advances the cursor on a complete
-  page to `max(newest accepted, observedAt − maxAge)` (so a stale run is
-  refused once), keeps it on a partial or failed page, and never lets a
-  refused run move it.
+  else `unavailable`; `partial` when the page is full (as many runs as were
+  asked for). `total_count` counts every run of the repository, not the page,
+  and is not read, nor is the `Link` header: deciding on `total_count` made
+  every poll of an established repository partial and the cursor never moved.
+- `githubPollStep`: pure cursor arithmetic. A page is the newest-created runs
+  and the cursor a time on `updated_at`, so a fresh run can show up late with
+  a time before the cursor, and the cursor never hides one: every valid run on
+  the page inside the freshness bound is returned every look, and the
+  consumer's key says which is new. Only a refused row older than
+  `cursor − 10 min` is left out. After every look that did not fail the
+  cursor is `max(previous cursor, newest accepted, observedAt − maxAge)`, a
+  number that never moves back; a refused run never moves it. `partial` is a
+  property of one look: a full page whose oldest run is newer than both the
+  previous cursor and `observedAt − maxAge`. The cursor moves on anyway;
+  holding it only repeated `partial`.
 
 The `github-poll` source runs those on the host's poll and applies the
 delivery rules: **the first look is the starting point** (unless
@@ -333,8 +342,29 @@ overlap re-reads it, and a failed listing is a failed look (backoff, status).
 A refusal is remembered apart from delivered runs, by reason and run time: it
 is reported once, and it never stops a later valid observation of the same
 run (a future-dated run is delivered once time catches up). The freshness
-floor is applied at each look rather than stored, and the poll's memory is
-written only when it changed, so an unchanged look writes nothing.
+floor is applied at each look rather than stored.
+
+**Nothing is forgotten.** Three earlier designs forgot delivered keys by time,
+or by page and time, and each had a sequence of clocks, pages or restarts that
+replayed a run or lost one. This one has no forgetting for those sequences to
+act on. Each delivered run is recorded under its own state key, `run:<id>`, as
+the ascending attempts delivered, before and after every emit: the source
+reads the record, emits only an attempt that is not in it, and adds the
+attempt after every subscriber took the event. The records are never deleted;
+the `poll` record, `{ v: 3, cursor, refused, legacyBefore? }`, holds only
+what one page bounds. One key per run, not one map, because a map grows with
+every run and has to be read and written whole at every look, while a record
+is read for the runs on the page and written once, when its run is delivered.
+The cost is storage: one small record per delivered run, not pruned.
+
+An older `poll` record (no `v`) forgot keys by time. It is upgraded in place
+in three steps, each safe to repeat: its remaining keys become records, its
+cursor less the overlap becomes `legacyBefore` (kept for good, because the
+runs the old version forgot stay on the page for as long as the page keeps
+them), and the record is written as `v: 3`. A valid run on the page with no
+record and a newest copy older than `legacyBefore` is taken as delivered
+without being emitted. The trust model, the damaged-state rule and the limits
+are in the reference.
 
 **Divergence, on purpose:** Station's poller processes the first page inside
 the 72-hour freshness window. Pine's rule is that setting a source up reports

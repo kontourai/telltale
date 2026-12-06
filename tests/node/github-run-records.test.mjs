@@ -1,0 +1,581 @@
+// What the workflow-run source remembers: each delivered run is recorded for
+// good under `run:<id>`, nothing is forgotten, and the cursor only reports
+// gaps. The pure step and the lister are tested here too, for the rules they
+// carry. Stores of 0.1.0, 0.1.1 and 0.1.2 come from fixtures/legacy-stores.json,
+// produced by running the real source of each release (see make-legacy-stores.mjs).
+import { afterEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { CURSOR_OVERLAP_MS, InMemoryStateStore, githubPollStep, listGitHubWorkflowRuns } from "../../dist/index.js";
+import { storedStateReaders } from "../../dist/sources/github-poll.js";
+import { newHost, collect } from "./helpers.mjs";
+import { REPO, T0, workflowRun } from "./run-field-rows.mjs";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+const LEGACY = JSON.parse(readFileSync(new URL("../fixtures/legacy-stores.json", import.meta.url), "utf8"));
+
+/** A run row: GitHub's shape, updated at `ms`. */
+const row = (id, ms, { attempt = 1, sha } = {}) => ({ ...workflowRun({ id }), run_attempt: attempt, updated_at: iso(ms), ...(sha ? { head_sha: sha } : {}) });
+const keyOf = (id, attempt = 1) => `workflow_run:${id}:${attempt}:completed`;
+const keysOf = (events) => events.map((e) => e.dedupKey);
+const respond = (runs, total = runs.length) => new Response(JSON.stringify({ total_count: total, workflow_runs: runs }), { status: 200 });
+
+// Every store a test builds is read back by the source's own readers afterwards.
+const stores = [];
+afterEach(() => {
+  while (stores.length) {
+    const store = stores.pop();
+    for (const key of store.keys()) {
+      if (key.endsWith(":poll")) assert.ok(storedStateReaders.checkedPoll(store.get(key)) !== undefined, `${key} passes its reader`);
+      else if (/:run:\d+$/.test(key)) storedStateReaders.checkedAttempts(store.get(key));
+    }
+  }
+});
+
+/** A source over a listing the test changes between looks. `listed({ file, now })` gives the page. */
+function liveSource({ start = T0, state, options = {}, listed, total, register = true }) {
+  const context = newHost({ start, ...(state ? { options: { state } } : {}) });
+  const store = state ?? context.state;
+  if (register) stores.push(store);
+  const fetch = async (url) => {
+    const file = /\/workflows\/([^/]+)\/runs/.exec(url)?.[1];
+    const runs = listed({ file, now: context.clock.now() });
+    return respond(runs, total);
+  };
+  context.host.add({ id: "ci", type: "github-poll", options: { repository: REPO, every: "5m", ...options }, bindings: { fetch } });
+  return { ...context, state: store, poll: () => store.get(store.keys().find((key) => key.endsWith(":poll"))), runRecords: () => Object.fromEntries(store.keys().filter((k) => /:run:\d+$/.test(k)).map((k) => [k.split(":run:")[1], store.get(k)])) };
+}
+
+async function begin(source) {
+  const seen = await collect(source.host, "ci");
+  await source.clock.advance(0);
+  return seen;
+}
+
+// ---- the lister and the step -------------------------------------------------------------------
+
+test("the lister does not read total_count or Link: a full page is partial, a shorter one is not", async () => {
+  const of = (body, headers = {}, perPage) => listGitHubWorkflowRuns({ repository: REPO, perPage, fetch: async () => new Response(JSON.stringify(body), { headers }) });
+  const one = row(1, T0 - MINUTE);
+  for (const total_count of [undefined, "818", null, -5, 1.5, 0, 818, 2 ** 60]) {
+    const page = await of({ total_count, workflow_runs: [one] });
+    assert.deepEqual([page.kind, page.partial], ["runs", false], String(total_count));
+  }
+  assert.equal((await of({ workflow_runs: [one] }, { link: '<x>; rel="next"' })).partial, false);
+  assert.equal((await of({ workflow_runs: [one, row(2, T0)] }, {}, 2)).partial, true, "a full page");
+  assert.equal((await of({ total_count: 1 })).outcome, "unavailable", "the runs array is still required");
+});
+
+test("the step returns every valid fresh run every look; the cursor leaves out only refused rows", () => {
+  const newest = row(1, T0 - MINUTE);
+  const late = row(2, T0 - 20 * MINUTE);
+  const stale = row(3, T0 - 80 * HOUR);
+  const page = (...runs) => [{ kind: "runs", runs, partial: false }];
+  const one = githubPollStep({ listings: page(newest, stale), cursor: undefined, repository: REPO, observedAt: T0 });
+  assert.equal(one.cursor.cursorMs, T0 - MINUTE);
+  const two = githubPollStep({ listings: page(newest, late, stale), cursor: one.cursor, repository: REPO, observedAt: T0 + 5 * MINUTE });
+  const events = two.observations.filter((o) => o.kind === "event").map((o) => o.semanticKey);
+  assert.deepEqual(events, [keyOf(2), keyOf(1)], "a run 20 minutes before the cursor is fresh and valid: returned");
+  assert.ok(!two.observations.some((o) => o.semanticKey === keyOf(3)), "a stale row the cursor has passed is left out");
+  const again = githubPollStep({ listings: page(newest, late, stale), cursor: two.cursor, repository: REPO, observedAt: T0 + 10 * MINUTE });
+  assert.deepEqual(again.observations.filter((o) => o.kind === "event").map((o) => o.semanticKey), [keyOf(2), keyOf(1)], "and every look after");
+});
+
+test("the step's cursor is the newest of the previous cursor, the newest accepted run and the freshness bound, after any look that did not fail", () => {
+  const step = (runs, cursor, observedAt, partial = false) => githubPollStep({ listings: [{ kind: "runs", runs, partial }], cursor, repository: REPO, observedAt, maxEventAgeMs: HOUR });
+  assert.equal(step([], undefined, T0).cursor.cursorMs, T0 - HOUR, "the bound, as a number");
+  assert.equal(step([row(1, T0 - MINUTE)], undefined, T0).cursor.cursorMs, T0 - MINUTE);
+  assert.equal(step([row(1, T0 - 30 * MINUTE)], { cursorMs: T0 - MINUTE }, T0).cursor.cursorMs, T0 - MINUTE, "never back");
+  assert.equal(step([row(1, T0 - 30 * MINUTE)], { cursorMs: T0 + HOUR }, T0 - HOUR).cursor.cursorMs, T0 + HOUR, "a clock set back does not lower it");
+  const future = step([row(1, T0 + 30 * MINUTE)], undefined, T0);
+  assert.equal(future.observations[0].kind, "refused");
+  assert.equal(future.cursor.cursorMs, T0 - HOUR, "a refused run never moves it");
+  assert.equal(step([row(1, T0 - MINUTE), row(2, T0 - 2 * MINUTE)], undefined, T0, true).cursor.cursorMs, T0 - MINUTE, "a partial look moves it too");
+  const failed = githubPollStep({ listings: [{ kind: "failed", outcome: "unavailable", detail: "x" }], cursor: { cursorMs: 5 }, repository: REPO, observedAt: T0 });
+  assert.deepEqual([failed.outcome, failed.cursor], ["unavailable", { cursorMs: 5 }]);
+});
+
+test("partial: a full page whose oldest run is newer than both the previous cursor and the freshness bound, and only then", () => {
+  const full = (...runs) => ({ kind: "runs", runs, partial: true });
+  const step = (listing, cursor) => githubPollStep({ listings: [listing], cursor, repository: REPO, observedAt: T0, maxEventAgeMs: HOUR });
+  const fresh = full(row(1, T0 - 20 * MINUTE), row(2, T0 - 10 * MINUTE));
+  assert.equal(step(fresh, { cursorMs: T0 - 30 * MINUTE }).outcome, "partial", "newer than the cursor");
+  assert.equal(step(fresh, undefined).outcome, "partial", "newer than the bound, with no cursor");
+  assert.equal(step(full(row(1, T0 - 40 * MINUTE), row(2, T0 - 10 * MINUTE)), { cursorMs: T0 - 30 * MINUTE }).outcome, "ok", "reaches the cursor");
+  assert.equal(step(full(row(1, T0 - 2 * HOUR), row(2, T0 - 10 * MINUTE)), undefined).outcome, "ok", "reaches past the bound");
+  assert.equal(step(full(row(1, T0 - 30 * MINUTE), row(2, T0 - 10 * MINUTE)), { cursorMs: T0 - 30 * MINUTE }).outcome, "ok", "at the cursor");
+  assert.equal(step({ kind: "runs", runs: [row(1, T0 - 20 * MINUTE)], partial: false }, { cursorMs: T0 - 30 * MINUTE }).outcome, "ok", "a short page");
+  assert.equal(githubPollStep({ listings: [full(row(1, T0 - 2 * HOUR)), full(row(2, T0 - 10 * MINUTE))], cursor: undefined, repository: REPO, observedAt: T0, maxEventAgeMs: HOUR }).outcome, "partial", "one page that may hold more is enough");
+});
+
+// ---- #8 -----------------------------------------------------------------------------------------
+
+test("#8: an established repository gets a cursor on the first look, and partial is only a burst, once", async () => {
+  const PER_PAGE = 20;
+  let listed = Array.from({ length: PER_PAGE }, (_, i) => row(818 - i, T0 - i * 25 * MINUTE));
+  const source = liveSource({ listed: () => listed, total: 818, options: { maxEventAgeHours: 1 } });
+  const { events } = await begin(source);
+  assert.equal(typeof source.poll().cursor.cursorMs, "number", "the first look sets a numeric cursor");
+  assert.equal(source.poll().cursor.cursorMs, T0);
+  assert.equal(source.host.status("ci").note, "", "its full page reaches past the freshness bound: complete");
+  for (let i = 0; i < 3; i++) {
+    await source.clock.advance(5 * MINUTE);
+    assert.equal(source.host.status("ci").note, "", `look ${i + 2}: not partial`);
+    assert.equal(source.poll().cursor.cursorMs, T0);
+  }
+  assert.equal(events.length, 0, "the first look was the starting point");
+  // A whole page of newer runs arrives.
+  listed = Array.from({ length: PER_PAGE }, (_, i) => row(900 + i, T0 + 15 * MINUTE + i * 10_000));
+  await source.clock.advance(5 * MINUTE);
+  assert.equal(source.host.status("ci").note, "the last look may have missed runs beyond the page");
+  assert.equal(source.poll().cursor.cursorMs, T0 + 15 * MINUTE + 19 * 10_000, "the cursor moved on");
+  assert.equal(events.length, PER_PAGE);
+  await source.clock.advance(5 * MINUTE);
+  assert.equal(source.host.status("ci").note, "", "the next look is complete");
+  assert.equal(events.length, PER_PAGE, "and delivers nothing again");
+});
+
+// ---- delivered once, across everything --------------------------------------------------------------
+
+test("a delivered run is recorded under run:<id> as the ascending attempts delivered, and the poll record holds no seen map", async () => {
+  let listed = [];
+  const source = liveSource({ listed: () => listed });
+  const { events } = await begin(source);
+  listed = [row(5, T0 + MINUTE)];
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(source.runRecords(), { 5: [1] });
+  listed = [row(5, T0 + 6 * MINUTE, { attempt: 2 }), row(5, T0 + MINUTE)];
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(source.runRecords(), { 5: [1, 2] });
+  assert.deepEqual(keysOf(events), [keyOf(5, 1), keyOf(5, 2)]);
+  assert.deepEqual(Object.keys(source.poll()).sort(), ["cursor", "refused", "v"]);
+  assert.equal(source.poll().v, 3);
+});
+
+async function deliveredOnce(name, build) {
+  test(name, async () => {
+    const A = row(1, T0 + 2 * MINUTE);
+    const N = row(2, T0 + 10 * MINUTE);
+    await build({ A, N, options: { maxEventAgeHours: 1 } });
+  });
+}
+
+deliveredOnce("delivered once across a restart; a never-delivered run is delivered", async ({ A, N, options }) => {
+  let listed = [];
+  const first = liveSource({ listed: () => listed, options });
+  const one = await begin(first);
+  listed = [A];
+  await first.clock.advance(5 * MINUTE);
+  await first.host.close();
+  const second = liveSource({ state: first.state, start: T0 + 6 * MINUTE, listed: () => [A, N], options });
+  const two = await begin(second);
+  await second.clock.advance(5 * MINUTE);
+  assert.deepEqual([keysOf(one.events), keysOf(two.events)], [[keyOf(1)], [keyOf(2)]]);
+});
+
+deliveredOnce("delivered once with the clock moved forward past the freshness window and back", async ({ A, N, options }) => {
+  let listed = [];
+  const first = liveSource({ listed: () => listed, options });
+  const one = await begin(first);
+  listed = [A];
+  await first.clock.advance(5 * MINUTE);
+  await first.host.close();
+  const later = liveSource({ state: first.state, start: T0 + 10 * HOUR, listed: () => [A], options });
+  const two = await begin(later);
+  await later.clock.advance(5 * MINUTE);
+  await later.host.close();
+  const back = liveSource({ state: first.state, start: T0 + 30 * MINUTE, listed: () => [A, N], options });
+  const three = await begin(back);
+  await back.clock.advance(5 * MINUTE);
+  assert.deepEqual([keysOf(one.events), two.events.length, two.refusals.length, keysOf(three.events)], [[keyOf(1)], 0, 0, [keyOf(2)]]);
+});
+
+deliveredOnce("delivered once when it leaves the page and returns after newer runs are deleted, with the clock set back", async ({ A, N, options }) => {
+  const newer = Array.from({ length: 3 }, (_, i) => row(100 + i, T0 + 90 * MINUTE + i * MINUTE));
+  let listed = [];
+  const first = liveSource({ listed: () => listed, options });
+  const one = await begin(first);
+  listed = [A];
+  await first.clock.advance(5 * MINUTE);
+  listed = newer;
+  for (let i = 0; i < 20; i++) await first.clock.advance(5 * MINUTE);
+  assert.ok(first.clock.now() > T0 + 100 * MINUTE);
+  await first.host.close();
+  const back = liveSource({ state: first.state, start: T0 + 30 * MINUTE, listed: () => [A, N], options });
+  const two = await begin(back);
+  await back.clock.advance(5 * MINUTE);
+  assert.deepEqual(keysOf(one.events).filter((k) => k === keyOf(1)), [keyOf(1)]);
+  assert.deepEqual(keysOf(two.events), [keyOf(2)], "A is back on the page and fresh again: not delivered again; N is");
+});
+
+deliveredOnce("delivered once when the same attempt returns with a newer updated_at", async ({ A, N, options }) => {
+  let listed = [];
+  const source = liveSource({ listed: () => listed, options });
+  const { events } = await begin(source);
+  listed = [A];
+  await source.clock.advance(5 * MINUTE);
+  listed = [{ ...A, updated_at: iso(T0 + 20 * MINUTE) }, N];
+  await source.clock.advance(5 * MINUTE);
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(keysOf(events), [keyOf(1), keyOf(2)]);
+});
+
+deliveredOnce("delivered once when a row turns malformed and valid again; a refusal is reported once", async ({ A, N, options }) => {
+  let listed = [];
+  const source = liveSource({ listed: () => listed, options });
+  const { events, refusals } = await begin(source);
+  listed = [A];
+  await source.clock.advance(5 * MINUTE);
+  const badA = { ...A, head_sha: "not-a-sha" };
+  const badN = { ...N, head_sha: "not-a-sha" };
+  listed = [badA, badN];
+  await source.clock.advance(5 * MINUTE);
+  await source.clock.advance(5 * MINUTE);
+  listed = [A, N];
+  await source.clock.advance(5 * MINUTE);
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(keysOf(events), [keyOf(1), keyOf(2)], "each once");
+  assert.deepEqual(refusals.map((r) => [r.reason, r.dedupKey]), [["malformed_request", keyOf(2)]], "the never-delivered one was refused once; the delivered one is not refused");
+});
+
+deliveredOnce("delivered once when two listings hold the run with different times; the newest valid copy is the one", async ({ A, N, options }) => {
+  const options2 = { ...options, workflowFiles: ["a.yml", "b.yml"] };
+  const copies = (now) => ({ "a.yml": [{ ...A, updated_at: iso(T0 + 2 * MINUTE) }], "b.yml": [{ ...A, updated_at: iso(T0 + 4 * MINUTE) }, N] });
+  let on = false;
+  const source = liveSource({ listed: ({ file, now }) => (on ? copies(now)[file] : []), options: options2 });
+  const { events } = await begin(source);
+  on = true;
+  await source.clock.advance(5 * MINUTE);
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(keysOf(events), [keyOf(1), keyOf(2)]);
+  assert.equal(events[0].occurredAt, iso(T0 + 4 * MINUTE).replace("Z", ".000Z"), "the newest copy's time");
+});
+
+deliveredOnce("another event's subscriber rejecting does not repeat a run already delivered in the look, and does not lose the one rejected", async ({ A, options }) => {
+  const N = row(2, T0 + 4 * MINUTE);
+  let listed = [];
+  const source = liveSource({ listed: () => listed, options });
+  const taken = [];
+  let rejecting = true;
+  await source.host.subscribe("ci", (event) => {
+    if (event.dedupKey === keyOf(2) && rejecting) throw new Error("subscriber down");
+    taken.push(event.dedupKey);
+  });
+  await source.clock.advance(0);
+  listed = [A, N];
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(taken, [keyOf(1)]);
+  assert.deepEqual(source.runRecords(), { 1: [1] }, "A is recorded before the failure goes on, N is not");
+  assert.equal(source.host.status("ci").state, "failing");
+  rejecting = false;
+  for (let i = 0; i < 8; i++) await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(taken, [keyOf(1), keyOf(2)], "N at the next look, A not again");
+  assert.deepEqual(source.runRecords(), { 1: [1], 2: [1] });
+});
+
+test("#9's clock sequence, as the issue has it: deliver, advance past the bound, restart earlier with the same store: reported once", async () => {
+  const run = row(9, T0 + 2 * MINUTE);
+  const N = row(10, T0 + 10 * MINUTE);
+  const options = { maxEventAgeHours: 1 };
+  let listed = [];
+  const first = liveSource({ listed: () => listed, options });
+  const one = await begin(first);
+  listed = [run];
+  await first.clock.advance(5 * MINUTE);
+  for (let i = 0; i < 16; i++) await first.clock.advance(5 * MINUTE);
+  assert.equal(first.clock.now(), T0 + 85 * MINUTE);
+  await first.host.close();
+  const second = liveSource({ state: first.state, start: T0 + 30 * MINUTE, listed: () => [run, N], options });
+  const two = await begin(second);
+  await second.clock.advance(5 * MINUTE);
+  await second.clock.advance(5 * MINUTE);
+  assert.deepEqual([keysOf(one.events), keysOf(two.events), one.refusals.length + two.refusals.length], [[keyOf(9)], [keyOf(10)], 0]);
+});
+
+// ---- the first look, and refusals ---------------------------------------------------------------------
+
+test("the first look with no poll record is the baseline: every valid run is recorded, none emitted; with backfill fresh ones are emitted and recorded", async () => {
+  const runs = [row(1, T0 - 80 * HOUR), row(2, T0 - 30 * MINUTE), row(3, T0 - MINUTE), { ...row(4, T0 - MINUTE), head_sha: "bad" }];
+  const plain = liveSource({ listed: () => runs });
+  const one = await begin(plain);
+  assert.deepEqual([one.events.length, one.refusals.length], [0, 0]);
+  assert.deepEqual(plain.runRecords(), { 2: [1], 3: [1] });
+  await plain.clock.advance(5 * MINUTE);
+  assert.equal(one.events.length, 0, "and they are not delivered afterwards");
+  const filled = liveSource({ listed: () => runs, options: { backfill: true } });
+  const two = await begin(filled);
+  assert.deepEqual(keysOf(two.events), [keyOf(2), keyOf(3)]);
+  assert.deepEqual(two.refusals.map((r) => [r.reason, r.dedupKey]), [["stale_event", keyOf(1)], ["malformed_request", keyOf(4)]]);
+  assert.deepEqual(filled.runRecords(), { 2: [1], 3: [1] });
+});
+
+test("a refusal is kept only while its key is on a listing of the look, a look that fails drops nothing, and no time is involved", async () => {
+  const bad = { ...row(5, T0 - MINUTE), updated_at: "not a time" };
+  let listed = [bad];
+  const source = liveSource({ listed: () => listed, options: { backfill: true, every: "1h", maxEventAgeHours: 1 } });
+  const { refusals } = await begin(source);
+  for (let i = 0; i < 5; i++) await source.clock.advance(HOUR);
+  assert.deepEqual(refusals.map((r) => r.dedupKey), [keyOf(5)], "reported once over six looks, six hours past the window");
+  assert.deepEqual(Object.keys(source.poll().refused), [keyOf(5)]);
+  listed = [];
+  await source.clock.advance(HOUR);
+  assert.deepEqual(source.poll().refused, {}, "dropped when on no listing");
+  listed = [bad];
+  await source.clock.advance(HOUR);
+  assert.equal(refusals.length, 2, "and reported again when it returns");
+});
+
+test("a look that fails drops no refusal", async () => {
+  const bad = { ...row(5, T0 - MINUTE), updated_at: "not a time" };
+  let status = 200;
+  const context = newHost({ start: T0 });
+  stores.push(context.state);
+  context.host.add({
+    id: "ci",
+    type: "github-poll",
+    options: { repository: REPO, every: "5m", backfill: true },
+    bindings: { fetch: async () => (status === 200 ? respond([bad]) : new Response("{}", { status })) },
+  });
+  await collect(context.host, "ci");
+  await context.clock.advance(0);
+  const key = context.state.keys().find((k) => k.endsWith(":poll"));
+  const before = JSON.stringify(context.state.get(key));
+  status = 401;
+  await context.clock.advance(5 * MINUTE);
+  assert.equal(context.host.status("ci").state, "failing");
+  assert.equal(JSON.stringify(context.state.get(key)), before, "nothing changed");
+});
+
+// ---- an older store --------------------------------------------------------------------------------
+
+/** The prefix a source with these options keeps its state under, found by running one. */
+async function prefixFor(options) {
+  const probe = liveSource({ listed: () => [], options, register: false });
+  await collect(probe.host, "ci");
+  await probe.clock.advance(0);
+  return probe.state.keys().find((k) => k.endsWith(":poll")).replace(/poll$/, "");
+}
+
+/** A store holding what `version` left behind, moved to the prefix a source with `options` uses. */
+async function legacyStore(version, options = {}) {
+  const prefix = await prefixFor(options);
+  const store = new InMemoryStateStore();
+  for (const [key, value] of Object.entries(LEGACY.stores[version])) store.set(key.replace(/^.*:(poll)$/, `${prefix}$1`), structuredClone(value));
+  return store;
+}
+
+const upgradedAt = T0 + 20 * MINUTE;
+const page = (...extra) => [row(1, T0 + MINUTE), row(2, T0 + 14 * MINUTE), ...extra];
+
+for (const version of Object.keys(LEGACY.stores)) {
+  test(`upgrade from ${version}: a delivered, forgotten key on the page is not emitted; a run newer than the legacy cursor is, once; the record is v 3`, async () => {
+    assert.equal(Object.keys(LEGACY.stores[version])[0], `${(await prefixFor({}))}poll`, "the fixture's state keys are the ones this source uses");
+    const state = await legacyStore(version);
+    const N = row(3, T0 + 20 * MINUTE);
+    const source = liveSource({ state, start: upgradedAt, listed: () => page(N) });
+    const { events, refusals } = await begin(source);
+    assert.deepEqual([keysOf(events), refusals.length], [[keyOf(3)], 0]);
+    assert.deepEqual(source.runRecords(), { 1: [1], 2: [1], 3: [1] }, "run 1 was passed over, run 2 carried over, run 3 delivered");
+    assert.equal(source.poll().v, 3);
+    assert.equal(source.poll().legacyBefore, T0 + 14 * MINUTE - CURSOR_OVERLAP_MS, "its cursor less the overlap, kept in the record");
+    assert.ok(!("seen" in source.poll()));
+    let writes = 0;
+    const set = state.set.bind(state);
+    state.set = (...args) => (writes++, set(...args));
+    await source.clock.advance(5 * MINUTE);
+    await source.clock.advance(5 * MINUTE);
+    assert.deepEqual([keysOf(events), writes], [[keyOf(3)], 0], "the next looks do nothing special");
+  });
+}
+
+test("upgrade: the same run in two listings on both sides of legacyBefore is emitted, on the newest copy; both before it, passed over", async () => {
+  const options = { workflowFiles: ["a.yml", "b.yml"] };
+  const state = await legacyStore("0.1.1", options);
+  const copies = {
+    "a.yml": [row(1, T0 + MINUTE), row(2, T0 + 14 * MINUTE), row(98, T0 + 2 * MINUTE), row(99, T0 + 2 * MINUTE)],
+    "b.yml": [row(98, T0 + 3 * MINUTE), row(99, T0 + 6 * MINUTE)],
+  };
+  const source = liveSource({ state, start: upgradedAt, options, listed: ({ file }) => copies[file] });
+  const { events } = await begin(source);
+  assert.deepEqual(keysOf(events), [keyOf(99)], "99: copies at +2m and +6m, newest after +4m; 98: +2m and +3m, both before");
+  assert.equal(events[0].occurredAt, iso(T0 + 6 * MINUTE).replace("Z", ".000Z"));
+  assert.deepEqual(Object.keys(source.runRecords()).sort(), ["1", "2", "98", "99"]);
+});
+
+test("upgrade: interrupted after step (a) and after step (b), then retried, it gives the same result", async () => {
+  const N = row(3, T0 + 20 * MINUTE);
+  const snapshot = (state) => Object.fromEntries(state.keys().sort().map((k) => [k.replace(/^.*:(poll|run:\d+)$/, "$1"), state.get(k)]));
+  const reference = liveSource({ state: await legacyStore("0.1.1"), start: upgradedAt, listed: () => page(N) });
+  const base = await begin(reference);
+  await reference.clock.advance(30 * MINUTE);
+  for (const [name, failOn] of [["after nothing was written (the first write fails)", 1], ["after (a) and (b), before (c) (the poll record's write fails)", 2]]) {
+    const state = await legacyStore("0.1.1");
+    let writes = 0;
+    const set = state.set.bind(state);
+    state.set = (...args) => {
+      if (++writes === failOn) throw new Error("store down");
+      return set(...args);
+    };
+    const source = liveSource({ state, start: upgradedAt, listed: () => page(N) });
+    const { events } = await begin(source);
+    assert.equal(events.length, 0, `${name}: nothing was delivered before the interruption`);
+    assert.equal(source.host.status("ci").state, "failing", name);
+    for (let i = 0; i < 8; i++) await source.clock.advance(30 * MINUTE);
+    assert.deepEqual(keysOf(events), keysOf(base.events), `${name}: the same events`);
+    assert.equal(source.host.status("ci").state, "running", name);
+    const [a, b] = [snapshot(state), snapshot(reference.state)];
+    delete a.poll.cursor;
+    delete b.poll.cursor;
+    assert.deepEqual(a, b, `${name}: the same store`);
+  }
+});
+
+test("upgrade: an old record whose cursor has no number has nothing to protect (a limit carried over from the old versions)", async () => {
+  const old = row(1, T0 + MINUTE);
+  const state = await legacyStore("0.1.1");
+  const key = state.keys().find((k) => k.endsWith(":poll"));
+  state.set(key, { seen: {}, refused: {}, cursor: {} });
+  const source = liveSource({ state, start: upgradedAt, listed: () => [old] });
+  const { events } = await begin(source);
+  assert.deepEqual(keysOf(events), [keyOf(1)]);
+  assert.ok(!("legacyBefore" in source.poll()));
+});
+
+test("upgrade: an old record with no cursor at all is not the first look: its starting point was taken long ago", async () => {
+  const state = await legacyStore("0.1.1");
+  const key = state.keys().find((k) => k.endsWith(":poll"));
+  state.set(key, { seen: {}, refused: {} });
+  const source = liveSource({ state, start: upgradedAt, listed: () => [row(1, T0 + MINUTE)] });
+  const { events } = await begin(source);
+  assert.deepEqual(keysOf(events), [keyOf(1)]);
+});
+
+// ---- damaged state -----------------------------------------------------------------------------------
+
+async function withRecords(records, { start = T0 + 30 * MINUTE, listed }) {
+  const probe = await prefixFor({});
+  const state = new InMemoryStateStore();
+  for (const [key, value] of Object.entries(records)) state.set(`${probe}${key}`, value);
+  return liveSource({ state, start, listed, register: false });
+}
+
+test("damaged state stops the look before anything is delivered", async () => {
+  const run = row(7, T0 + 10 * MINUTE);
+  const ok = { v: 3, cursor: { cursorMs: T0 }, refused: {} };
+  const poll = (record) => ({ poll: record });
+  const cases = {
+    "a poll record that is a Map": poll(new Map([["v", 3]])),
+    "a poll record that is an array": poll([]),
+    "a poll record that is a number": poll(5),
+    "an empty poll record": poll({}),
+    "another version": poll({ ...ok, v: 2 }),
+    "a version 4": poll({ ...ok, v: 4 }),
+    "a seen map in a record of this version": poll({ ...ok, seen: {} }),
+    "a cutoff": poll({ ...ok, cutoff: 0 }),
+    "an unknown member": poll({ ...ok, extra: 1 }),
+    "a cursor that is a number": poll({ ...ok, cursor: 5 }),
+    "a cursor with a text time": poll({ ...ok, cursor: { cursorMs: "5" } }),
+    "a cursor with no time": poll({ ...ok, cursor: {} }),
+    "a cursor with a null time": poll({ ...ok, cursor: { cursorMs: null } }),
+    "a cursor with an infinite time": poll({ ...ok, cursor: { cursorMs: Number.POSITIVE_INFINITY } }),
+    "refused as a Map": poll({ ...ok, refused: new Map() }),
+    "refused as an array": poll({ ...ok, refused: [] }),
+    "no refused": poll({ v: 3, cursor: ok.cursor }),
+    "a null refusal": poll({ ...ok, refused: { [keyOf(1)]: null } }),
+    "a refusal with no reason": poll({ ...ok, refused: { [keyOf(1)]: { at: 5 } } }),
+    "a refusal with a number for a reason": poll({ ...ok, refused: { [keyOf(1)]: { as: 5, at: 5 } } }),
+    "a refusal with a text time": poll({ ...ok, refused: { [keyOf(1)]: { as: "stale_event:5", at: "5" } } }),
+    "a refusal with an infinite time": poll({ ...ok, refused: { [keyOf(1)]: { as: "x", at: Number.NaN } } }),
+    "a refusal entry that is a Map": poll({ ...ok, refused: { [keyOf(1)]: new Map() } }),
+    "a legacyBefore that is text": poll({ ...ok, legacyBefore: "5" }),
+    "a legacyBefore that is null": poll({ ...ok, legacyBefore: null }),
+    "an old record with a null seen time": poll({ seen: { [keyOf(1)]: null }, refused: {}, cursor: { cursorMs: T0 } }),
+    "an old record with a seen key that is no run": poll({ seen: { "workflow_run:x:1:completed": 5 }, refused: {}, cursor: { cursorMs: T0 } }),
+    "an old record with seen as a Map": poll({ seen: new Map(), refused: {} }),
+    "an old record with seen as an array": poll({ seen: [], refused: {} }),
+    "a run record that is a Map": { poll: ok, "run:7": new Map() },
+    "a run record that is an object": { poll: ok, "run:7": { 1: 1 } },
+    "a run record that is a number": { poll: ok, "run:7": 1 },
+    "a run record with a repeat": { poll: ok, "run:7": [1, 1] },
+    "a run record out of order": { poll: ok, "run:7": [2, 1] },
+    "a run record with zero": { poll: ok, "run:7": [0] },
+    "a run record with a negative number": { poll: ok, "run:7": [-1] },
+    "a run record with a float": { poll: ok, "run:7": [1.5] },
+    "a run record with text": { poll: ok, "run:7": ["1"] },
+    "a run record with a number beyond the safe range": { poll: ok, "run:7": [2 ** 60] },
+    "a run record with a hole": { poll: ok, "run:7": [1, , 3] },
+    "a run record with a null": { poll: ok, "run:7": [null] },
+  };
+  for (const [what, records] of Object.entries(cases)) {
+    const source = await withRecords(records, { listed: () => [run] });
+    const { events, refusals } = await collect(source.host, "ci");
+    await source.clock.advance(0);
+    assert.deepEqual([events.length, refusals.length], [0, 0], `${what}: nothing delivered`);
+    assert.equal(source.host.status("ci").state, "failing", what);
+    assert.match(source.host.status("ci").error, /stored poll state is damaged/, what);
+    const written = source.state.keys().filter((k) => k.endsWith(":poll") || /:run:\d+$/.test(k)).length;
+    assert.equal(written, Object.keys(records).length, `${what}: nothing was written`);
+  }
+  const fine = {
+    "negative and pre-epoch times": { poll: { v: 3, cursor: { cursorMs: -1e12 }, refused: { [keyOf(1)]: { as: "stale_event:-5", at: -5 } }, legacyBefore: -3 }, "run:7": [1, 2, 9007199254740991] },
+    "an old record": { poll: { seen: { [keyOf(1)]: 5 }, refused: { [keyOf(2)]: { as: "x", at: 5 } }, cursor: { cursorMs: 5 } } },
+  };
+  for (const [what, records] of Object.entries(fine)) {
+    const source = await withRecords(records, { listed: () => [run] });
+    stores.push(source.state);
+    await collect(source.host, "ci");
+    await source.clock.advance(0);
+    assert.notEqual(source.host.status("ci").state, "failing", what);
+  }
+});
+
+test("nothing this version writes fails its own reader, with the clock before 1970", async () => {
+  const before1970 = Date.parse("1969-12-20T00:00:00Z");
+  const listed = [row(1, before1970 - 3 * 24 * HOUR), row(2, before1970 - HOUR), { ...row(3, before1970 - HOUR), head_sha: "bad" }];
+  const source = liveSource({ start: before1970, listed: () => listed, options: { backfill: true, maxEventAgeHours: 24 } });
+  const { events, refusals } = await begin(source);
+  assert.deepEqual([keysOf(events), refusals.map((r) => r.reason)], [[keyOf(2)], ["stale_event", "malformed_request"]]);
+  assert.ok(source.poll().cursor.cursorMs < 0 && Object.values(source.poll().refused).every((r) => r.at < 0));
+  for (let look = 0; look < 6; look++) await source.clock.advance(5 * MINUTE);
+  assert.equal(source.host.status("ci").state, "running", "every later look reads what an earlier one wrote");
+});
+
+// ---- memory ------------------------------------------------------------------------------------------
+
+test("200 looks of new pages: the poll record does not grow, and run: records equal the runs delivered", async () => {
+  let look = 0;
+  const page3 = () => Array.from({ length: 3 }, (_, i) => row(look * 3 + i + 1, T0 + look * 5 * MINUTE - MINUTE));
+  const source = liveSource({ listed: () => page3() });
+  const { events } = await begin(source);
+  const sizes = [];
+  for (look = 0; look < 200; look++) {
+    await source.clock.advance(look === 0 ? 0 : 5 * MINUTE);
+    sizes.push(JSON.stringify(source.poll()).length);
+  }
+  assert.equal(events.length, 3 * 199, "every run of every later page, once");
+  assert.equal(Object.keys(source.runRecords()).length, events.length + 3, "one record per run delivered or taken at the starting point");
+  assert.ok(Math.max(...sizes) <= Math.min(...sizes) + 8, `the poll record has the same size at every look (${Math.min(...sizes)}..${Math.max(...sizes)})`);
+  assert.deepEqual(Object.keys(source.poll()).sort(), ["cursor", "refused", "v"]);
+  assert.deepEqual(source.poll().refused, {});
+  assert.equal(source.state.keys().filter((k) => /:run:\d+$/.test(k)).length, 600);
+});
+
+test("a delivered run's record is never deleted or rewritten except to add an attempt", async () => {
+  let listed = [];
+  const source = liveSource({ listed: () => listed });
+  await begin(source);
+  const writes = [];
+  const set = source.state.set.bind(source.state);
+  const del = source.state.delete.bind(source.state);
+  let deleted = 0;
+  source.state.set = (key, value) => (writes.push([key.split(":").slice(-2).join(":"), JSON.stringify(value)]), set(key, value));
+  source.state.delete = (key) => (deleted++, del(key));
+  listed = [row(1, T0 + MINUTE)];
+  await source.clock.advance(5 * MINUTE);
+  listed = [row(1, T0 + 9 * MINUTE), row(1, T0 + 8 * MINUTE, { attempt: 2 })];
+  for (let i = 0; i < 40; i++) await source.clock.advance(HOUR);
+  assert.equal(deleted, 0);
+  assert.deepEqual(writes.filter(([key]) => key.startsWith("run:")), [["run:1", "[1]"], ["run:1", "[1,2]"]]);
+});

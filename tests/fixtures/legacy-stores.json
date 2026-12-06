@@ -1,0 +1,39 @@
+{
+  "T0": 1793534400000,
+  "repository": "example-org/example-repo",
+  "stores": {
+    "0.1.0": {
+      "ci:91a0e33517d49794:poll": {
+        "seen": {
+          "workflow_run:2:1:completed": 1793535240000
+        },
+        "refused": {},
+        "cursor": {
+          "cursorMs": 1793535240000
+        }
+      }
+    },
+    "0.1.1": {
+      "ci:91a0e33517d49794:poll": {
+        "seen": {
+          "workflow_run:2:1:completed": 1793535240000
+        },
+        "refused": {},
+        "cursor": {
+          "cursorMs": 1793535240000
+        }
+      }
+    },
+    "0.1.2": {
+      "ci:91a0e33517d49794:poll": {
+        "seen": {
+          "workflow_run:2:1:completed": 1793535240000
+        },
+        "refused": {},
+        "cursor": {
+          "cursorMs": 1793535240000
+        }
+      }
+    }
+  }
+}

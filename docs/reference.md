@@ -199,6 +199,83 @@ For workflow runs:
 - **For a consumer:** match on `run.cross_repository` or
   `run.head_repository_id`, never on a fork's name or branch. `run.head_branch`
   is there only for runs from the repository itself.
+- **The trust model.** GitHub's API is trusted for what it reports. The
+  untrusted party is a fork's owner or an outside contributor, who choose
+  strings GitHub passes through (names, branches). Input is parsed JSON. What
+  the source stores is written by this library into the consumer's own store:
+  a damaged record stops the source rather than cause a repeat, but a caller
+  that hands in getters or proxies in process is not an attacker.
+- **What the listing and the step do.** `listGitHubWorkflowRuns` does not read
+  `total_count` (it counts every run of the repository, not the page) or the
+  `Link` header: a listing is `partial` when its page is full, as many runs as
+  were asked for. `githubPollStep` returns every valid fresh run on the page
+  every look, and never leaves one out because of the cursor: the page is the
+  newest-created runs and the cursor a time on `updated_at`, so a fresh run can
+  show up late with a time before the cursor. The cursor leaves out only
+  refused rows (stale, malformed, another repository) older than the cursor
+  less the overlap. After every look that did not fail, `partial` or not, the
+  cursor is the newest of the previous cursor, the newest accepted run and
+  `observedAt − maxEventAgeMs`: a number, never lower, and a refused run never
+  moves it. A look is `partial` when some page is full and its oldest run is
+  newer than both the previous cursor and the freshness bound: fresh runs not
+  yet seen may lie beyond the page. That describes this look only. **A
+  consumer that calls the step itself** must dedupe on the semantic key for as
+  long as it can, and store the cursor after `ok` and after `partial`.
+- **What the source remembers: each delivered run, for good.** One state key
+  per run id, `run:<id>`, whose value is the ascending array of the attempts
+  delivered. Before an event for `(id, attempt)` is emitted the source reads the
+  record and emits nothing if the attempt is in it; after a successful emit
+  (every subscriber took it) it writes the array with the attempt added.
+  Records are never deleted and never rewritten except to add an attempt:
+  there is no `seen` map, no forgetting by time and no limit on how many are
+  kept. **A run the source has delivered is never delivered again**, whatever
+  the clock does, however the page changes, across restarts and upgrades,
+  given a store that keeps what it is told to keep. A fresh valid run on the
+  page that has not been delivered is delivered. Within one look a key is
+  handled once: when two listings hold the run, or one run with two times,
+  the valid copy with the newest `updated_at` is the one.
+- **The `poll` record** is `{ v: 3, cursor, refused, legacyBefore? }`. `cursor`
+  is the step's, stored after every look that did not fail. `refused` holds the
+  refusals already reported (same reason and run time: once), each kept only
+  while its key is on a listing of this look; one on no listing is dropped, a
+  look that fails drops nothing, and no time is involved. The memory the
+  source holds between looks is therefore bounded by one page.
+- **The first look** with no `poll` record, without `backfill`, is the baseline:
+  every valid run on the page is recorded as delivered without being emitted.
+  With `backfill`, fresh runs are emitted and recorded.
+- **A subscriber that rejects an event** leaves that run without a record, so
+  it is delivered again at the next look (at least once). The records of runs
+  delivered earlier in the same look are written before the failure goes on.
+- **An older store.** A `poll` record with no `v` was written by 0.1.0, 0.1.1
+  or 0.1.2, which forgot delivered keys below their cursor less the overlap
+  while those runs could still be fresh and on the page. It is upgraded in
+  place, each step safe to repeat if a later one fails: (a) every key of the
+  old `seen` is written into its `run:<id>`; (b) if the old cursor is a number,
+  `legacyBefore` is that cursor less `CURSOR_OVERLAP_MS`; (c) the `poll` record
+  is written as `v: 3`. `legacyBefore` stays in the record: a valid run on the
+  page with no record whose newest valid copy is older than `legacyBefore` is
+  recorded as delivered without being emitted (the old version delivered it
+  or passed it over, and then forgot the key).
+- **Damaged state stops the look**, with "the stored poll state is damaged",
+  before anything is delivered: a `poll` record that is not a plain object
+  with own data members of the shapes above (`v` absent, for an old record,
+  or 3; finite numbers where numbers are expected, negative and pre-epoch
+  times included; refusals that are `{ as: string, at: number }`), or a
+  `run:<id>` that is not a plain array of positive safe integers in ascending
+  order with no repeat.
+- **Limits.** Runs that never appear on page one are never seen, as before. An
+  old record whose cursor has no number has nothing to protect: runs its
+  version forgot are delivered once if they are fresh and on the page.
+  Delivery is at least once on a subscriber or store failure. Storage grows
+  by one small record per delivered run and is not pruned; a host that wants
+  to bound it chooses what to delete knowing that a deleted record lets that
+  run be delivered again while it is fresh and on the page.
+- **For a host:** expect one `run:<id>` key per run delivered, a few bytes each
+  (the attempts), under the source's state prefix, plus one `poll` key. The
+  `poll` record is rewritten whenever the cursor moves, which on a repository
+  with no new runs is every look: the cursor then follows the freshness bound.
+- The note after a `partial` look is "the last look may have missed runs beyond
+  the page"; the next complete look clears it.
 
 For issues and pull requests:
 
