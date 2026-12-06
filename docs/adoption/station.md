@@ -506,11 +506,17 @@ reads at most 30 numbers above the newest listed item (2 without a token).
   fork; `pull_request.head_repository_id` is that repository's numeric id.
   No name of the head repository or its owner is in the event.
   `pull_request.base_ref` and `pull_request.head_repository_id` may be
-  absent: a matcher that names one does not match such an event.
+  absent: a matcher that names one does not match such an event. A workflow
+  run says the same with `run.head_repository_id` and `run.cross_repository`.
+  Match on one of those, never on a fork's name or branch:
+  `run.head_repository` is carried only when it is a valid `owner/repo`, and
+  `run.head_branch` only for a run from the repository itself
+  (`run.cross_repository` is `"false"`).
 - **`repository` is GitHub's spelling**, not the configured one, when they
   differ in case. A matcher on `repository` should use GitHub's. This holds
-  for the new streams only: the workflow-run normalizer still matches the
-  configured name exactly, as in 0.1.0.
+  for workflow runs as well after 0.1.1, compared without regard to ASCII
+  case; before it the workflow-run normalizer matched the configured name
+  exactly.
 - **A 403 or 429 from the new listers is `unavailable`,** whatever the
   response says, and only a 401 is `unauthorized`. The run lister is
   unchanged.

@@ -1,7 +1,10 @@
 // What the workflow-run path accepted, refused and emitted in 0.1.0, for the
 // repository names a later change is most likely to disturb. These answers
 // were read off the 0.1.0 code by running this file against it; the path
-// must keep giving them.
+// must keep giving them, except where a later release changed an answer on
+// purpose. Those assertions say so: the repository name is compared without
+// regard to ASCII case, and a head repository's name outside GitHub's grammar
+// is left out of the event.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { githubPollStep, listGitHubWorkflowRuns, normalizeGitHubWorkflowRun } from "../../dist/index.js";
@@ -31,9 +34,12 @@ function workflowRun(payloadRepository, { headRepository = payloadRepository } =
 const normalize = (configured, payload, options) => normalizeGitHubWorkflowRun(workflowRun(payload, options), { repository: configured, receivedAt: T0 });
 const emptyListing = async () => new Response(JSON.stringify({ total_count: 0, workflow_runs: [] }));
 
-test("0.1.0 run normalizer: the configured repository is matched exactly, casing included", () => {
+test("0.1.0 run normalizer: the configured repository is matched by name (without regard to ASCII case after 0.1.1)", () => {
+  // 0.1.0 refused this as wrong_repository. GitHub's spelling is the event's.
   const n = normalize("Example-Org/Example-Repo", "example-org/example-repo");
-  assert.deepEqual([n.kind, n.reason], ["refused", "wrong_repository"]);
+  assert.equal(n.kind, "event");
+  assert.equal(n.fields.repository, "example-org/example-repo");
+  assert.equal(normalize("Example-Org/Example-Repo", "example-org/other-repo").reason, "wrong_repository");
   const same = normalize("Example-Org/Example-Repo", "Example-Org/Example-Repo");
   assert.equal(same.kind, "event");
   assert.equal(same.fields.repository, "Example-Org/Example-Repo");
@@ -45,15 +51,19 @@ test("0.1.0 run normalizer: any bounded text GitHub and the caller agree on is a
     assert.equal(n.kind, "event", repository);
     assert.equal(n.fields.repository, repository);
     assert.equal(n.fields["run.html_url"], `https://github.com/${repository}/actions/runs/37423043587`);
-    assert.equal(n.fields["run.head_repository"], repository);
+    // 0.1.0 carried the head repository's name whatever it was; after 0.1.1 only one that is an owner/repo.
+    if (repository === "example-org/.github") assert.equal(n.fields["run.head_repository"], repository);
+    else assert.ok(!("run.head_repository" in n.fields), repository);
   }
-  assert.equal(normalize("example-org/example-repo", "example-org/example-repo", { headRepository: "some user/a fork" }).fields["run.head_repository"], "some user/a fork");
+  assert.ok(!("run.head_repository" in normalize("example-org/example-repo", "example-org/example-repo", { headRepository: "some user/a fork" }).fields));
 });
 
 test("0.1.0 run step: it applies the normalizer's repository rule", () => {
   const step = (configured, payload) =>
     githubPollStep({ listings: [{ kind: "runs", runs: [workflowRun(payload)], partial: false }], cursor: undefined, repository: configured, observedAt: T0 });
-  assert.equal(step("Example-Org/Example-Repo", "example-org/example-repo").observations[0].reason, "wrong_repository");
+  // 0.1.0: wrong_repository. After 0.1.1 the same repository in another case.
+  assert.equal(step("Example-Org/Example-Repo", "example-org/example-repo").observations[0].kind, "event");
+  assert.equal(step("Example-Org/Example-Repo", "example-org/other-repo").observations[0].reason, "wrong_repository");
   assert.equal(step("example-org/example-repo/extra", "example-org/example-repo/extra").observations[0].kind, "event");
   assert.equal(step("example-org/.github", "example-org/.github").observations[0].kind, "event");
 });
