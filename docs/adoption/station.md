@@ -264,6 +264,264 @@ current first poll (process the window) is preserved. Station resolves its
 credential binding and settles it around `listGitHubWorkflowRuns`, passing the
 token string; Telltale never sees the binding.
 
+### New issues and pull requests, through the same pure layer
+
+Two more poll streams, "issue opened" and "pull request opened", use the same
+shapes as the workflow-run loop.
+
+| Station needs | Telltale |
+| --- | --- |
+| what GitHub says about the new numbers | `listGitHubIssues({ repository, token, cursor, signal, fetch })`, `listGitHubPullRequests(...)` |
+| the cursor loop | `githubCreatedPollStep({ resource, listing, cursor, repository, observedAt, maxEventAgeMs })`, `resource` `"issue"` or `"pull_request"` |
+| the cursor to store after one observation | `githubCreatedCursorAfter(cursor, observation)` |
+| a single item checked | `normalizeGitHubIssue`, `normalizeGitHubPullRequest` |
+
+```ts
+const cursor = state?.createdCursor;          // what was last stored, or undefined
+const listing = await listGitHubIssues({ repository: source.repository, token, cursor, signal });
+const step = githubCreatedPollStep({
+  resource: "issue",
+  listing,
+  cursor,
+  repository: source.repository,
+  observedAt,
+  maxEventAgeMs: AUTOMATION_EXECUTION_LIMITS.maxEventAgeMs,
+});
+if (step.outcome === "invalid_cursor" || step.outcome === "repository_changed") {
+  /* the stored cursor is not this stream's, or the name now stands for another repository:
+     stop and surface it; do not clear the cursor automatically */
+  return;
+}
+for (const obs of step.observations) {
+  // One transaction per observation: the ledger row and the cursor after it, together.
+  ledger.transaction(() => {
+    if (obs.kind === "refused") {
+      /* recordAutomationRefusal, as for a run */
+    } else {
+      recordAutomationEvent({
+        event: {
+          schemaVersion: 1,
+          eventId: randomUUID(),
+          sourceId: source.id,
+          sourceKind: "github-poll",
+          type: "github.issue.opened",           // Station's name for Telltale's `issue.opened`
+          semanticKey: obs.semanticKey,          // issue:<id>:opened
+          occurredAt: new Date(obs.createdAtMs).toISOString(),
+          receivedAt: new Date(observedAt).toISOString(),
+          fields: obs.fields,                    // GITHUB_ISSUE_FIELDS
+        },
+        transportId: obs.semanticKey,
+        /* ledger, rules, source, now */
+      });
+    }
+    ledger.storeCreatedCursor(source.id, githubCreatedCursorAfter(step.cursor, obs));
+  });
+}
+// Everything was handled: the step's own cursor, which also covers trailing numbers that were not items.
+ledger.recordPoll({ sourceId: source.id, polledAt: now, outcome: step.outcome, behind: step.behind, createdCursor: step.cursor });
+```
+
+#### What Station must persist
+
+**One object per source and stream, whole, as returned.** It has four
+members:
+
+| Member | Is |
+| --- | --- |
+| `resource` | `"issue"` or `"pull_request"`: the stream it belongs to |
+| `repository` | the configured `owner/repo`, lower-cased |
+| `repositoryId` | GitHub's id of the repository the watermark was counted in |
+| `watermark` | every number at or below it has been classified, and if it was an item of this stream it has been handed on |
+
+- 0.1.0 had no cursor for these streams, so there is nothing to migrate.
+  The workflow-run stream keeps its own `{ cursorMs }` unchanged; the two
+  are different objects and are not interchangeable.
+- Store all four members and only them. A JSON column, written and read
+  back whole, is the simple way: every cursor the step returns is a plain
+  record that survives `JSON.parse(JSON.stringify(cursor))` unchanged. The
+  step checks every member and refuses anything else (a bare number, an
+  extra or missing member, another stream's cursor) with `invalid_cursor`:
+  no observations, the value handed back untouched. It never treats a value
+  it cannot read as "no cursor".
+- Do not build the object by hand. Take it from the step, or from
+  `githubCreatedCursorAfter`.
+- **Resetting is a decision.** Storing no cursor starts a new baseline: the
+  next poll reports nothing and everything opened in between is skipped. Do
+  it on purpose (a source re-created, an operator's action), not as a
+  recovery from `invalid_cursor` or `repository_changed`.
+
+#### When to store it
+
+The cursor says every number up to its watermark is done. So:
+
+- **After each observation is durably handled,** store
+  `githubCreatedCursorAfter(step.cursor, observation)`, in the same
+  transaction as the row that handles it. Observations come lowest number
+  first, so the stored watermark is always the last number that is done.
+- **If handling one fails, stop** and keep what is stored. The next poll
+  starts again at exactly that observation, whatever has arrived since.
+- **After the last one, store `step.cursor`.** It also covers the numbers
+  after the last item that were not items. With no observations it is
+  simply the cursor to keep.
+- Storing `step.cursor` before the observations are handled would lose
+  whichever of them then failed: nothing would ever look at those numbers
+  again.
+
+#### Delivery is at least once
+
+A crash between handling an observation and storing its cursor hands the
+same observation on again at the next poll, and Telltale's own source
+delivers to several subscribers at least once each. Dedupe on the semantic
+key (`obs.semanticKey`, which is the event's `dedupKey`): Station's ledger
+already does. One happening has one key, however often it is delivered, and
+no key occurs twice in one step.
+
+#### An item not taken in time is refused as stale
+
+**An item that is not taken before it passes the freshness bound is refused
+as stale, once.** Telltale keeps no record of an observation that was
+handed on and not handled. The next poll reads the number again and
+classifies it against `observedAt` again. If handling keeps failing until
+the item's `created_at` is older than `maxEventAgeMs` (72 hours by
+default), what comes back for that number is a `stale_event` refusal, not
+the event: record the refusal and store the cursor, and the number is done.
+The bound is a promise to whoever acts on the event that it is fresh,
+whichever side was slow. A consumer that would rather act late must keep
+its own record of what it was handed.
+
+#### The baseline
+
+With no stored cursor the step hands on nothing and returns a cursor whose
+watermark is the highest number GitHub was found to hold an item at: the
+highest number on the newest page of the issues listing, or an item found
+just above it (0 for a repository with no issues or pull requests). No
+clock is consulted, on either side, so a host whose clock is off neither
+fires for issues that already existed nor loses the ones opened next. A
+baseline reads at most 30 numbers above the newest listed item (2 without
+a token), so "what was already there is not reported" holds for the items
+the baseline reached: a longer run of issues transferred in, which GitHub
+does not list as newest, is reported by the following polls. A
+failed listing takes no baseline: the first poll that works becomes the
+baseline.
+
+#### What the outcomes mean
+
+`step.behind` is how many numbers, up to the newest item GitHub was found to
+hold, are still to be classified. `0` means caught up.
+
+| Outcome | Means | Do |
+| --- | --- | --- |
+| `ok` | every number up to the newest item was classified | handle the observations, store the cursor |
+| `partial` | the allowance of calls for one poll ran out first; `behind` numbers remain | the same; the next poll goes on from there |
+| `unauthorized`, `unavailable` | a request failed, and `step.detail` says which; `behind` numbers remain, or `behind` is absent when nothing of the poll could be believed | the same for what was read, and record the failure |
+| `repository_changed` | the name now stands for another repository than the one the cursor was counted in (deleted and created again) | stop; nothing was done and the cursor is unchanged. Starting again in the new repository is an operator's decision: store no cursor |
+| `invalid_cursor` | the stored cursor is not this stream's | stop; nothing was done |
+
+On the first four the observations returned are real and the cursor
+returned is the one to store once they are handled. Being behind is not
+loss: **nothing is skipped.** A burst is caught up over the following polls,
+oldest first, with an allowance of 30 calls a poll beyond what the newest
+page serves (2 without a token). A number costs one call, and a pull
+request that neither newest page holds costs two. `behind` counts up to the
+highest number known to be an item, a pull request that was found and
+could not be described yet included. So there is nothing to record as missing and nothing to
+recover by other means.
+
+One failure that is not an outage: `unavailable` with the `detail`
+`GitHub answered HTTP 403 for the issues listing` (or 404), poll after poll.
+The token may not read issues. See the permissions below.
+
+**A newest item that is deleted, or transferred away, after it was handed
+on is not a failure.** The listing then ends below the watermark; the step
+answers `ok` with no observations and the cursor unchanged, as long as the
+listing's `repositoryId` is the cursor's. The next item opened takes the
+next number and is reported once. With another id the same listing is
+`repository_changed`.
+
+#### What the token must be allowed
+
+| Stream | Needs to read |
+| --- | --- |
+| issues | issues |
+| pull requests | issues **and** pull requests |
+
+Both streams find the numbers through the issues endpoints, which serve
+issues and pull requests alike; only the pull request stream goes on to the
+pulls endpoints. Both read the repository itself, which every token granted
+to a repository may. GitHub answers a missing permission with 403 or 404,
+not 401, so it shows as `unavailable`; the `detail` names the request that
+was refused (`the issues listing`, `the pulls listing`, `an issue`, `a pull
+request`, `the repository`) and nothing the response said.
+
+#### What a poll costs
+
+| One poll | With a token | Without |
+| --- | --- | --- |
+| Nothing new | 11 requests | 2 |
+| Nothing new, and the newest page ends below the watermark | 12 | 3 |
+| New numbers, all on the newest page | 13 (14 for pull requests) | 4 (5 for pull requests) |
+| Catching up beyond the page, the allowance used up | 33 | 5 |
+| The most a poll can ask | 35 | 7 |
+
+The most is the page, three reads to confirm its newest number (two that
+were gone before they were read, and a third), the whole allowance and the
+repository. At twelve polls an hour that is 420 requests with a token.
+Without one it is past GitHub's 60 an hour: GitHub then answers 403, the
+poll is `unavailable`, and nothing is lost.
+
+Ten of the eleven are the look above the newest item (one of the two
+without a token). The twelfth is the read of the repository, made on every
+poll while the newest page ends below the watermark: until the next item is
+opened after the newest one was deleted or transferred away, or after an
+item that was transferred in became the watermark. An issue transferred in from another repository takes the
+next number and keeps its old creation time, so the listing never shows it
+as newest. It is found when it is within 10 numbers (1 without a token)
+above the newest item the poll knows of, and otherwise as soon as anything
+newer is opened. One that was already there at the baseline is part of the
+baseline and is not reported, as long as the baseline's look reached it: it
+reads at most 30 numbers above the newest listed item (2 without a token).
+
+#### What else differs from the workflow-run loop
+
+- **Pass the cursor to the lister,** and pass the listing to the step
+  whole: the step needs its `repositoryId`. A lister of Station's own must
+  keep the same rules: classify each number in ascending order; believe the
+  newest number only after a read of it, and when none of the newest is
+  confirmed, read upward from the watermark instead of failing; count a
+  pull request it found and could not describe as the newest known; treat 404, 410 and 301 for one
+  number as "not an item"; stop before a number on any other failure; pass
+  no number above the highest item found; read the repository's id last
+  whenever the cursor would move; never follow a redirect or a `Link`
+  header; give up on a request when its signal aborts or its deadline
+  passes, without waiting for the body.
+- **A refusal is final.** A refused item's number is done like any other.
+- **`observedAt` only classifies.** It decides `stale_event`, and
+  `malformed_request` for a creation time more than a day ahead, and nothing
+  else. `occurredAt` is `createdAtMs`, where a run has `updatedAtMs`.
+- **Fields are new.** `GITHUB_ISSUE_FIELDS` and `GITHUB_PULL_REQUEST_FIELDS`
+  list what a matcher may name. `author_association` is the field to match on
+  when a rule should fire only for an owner, member or collaborator; it is
+  GitHub's statement about the author, not the author's.
+  `pull_request.cross_repository` says whether a pull request comes from a
+  fork; `pull_request.head_repository_id` is that repository's numeric id.
+  No name of the head repository or its owner is in the event.
+  `pull_request.base_ref` and `pull_request.head_repository_id` may be
+  absent: a matcher that names one does not match such an event.
+- **`repository` is GitHub's spelling**, not the configured one, when they
+  differ in case. A matcher on `repository` should use GitHub's. This holds
+  for the new streams only: the workflow-run normalizer still matches the
+  configured name exactly, as in 0.1.0.
+- **A 403 or 429 from the new listers is `unavailable`,** whatever the
+  response says, and only a 401 is `unauthorized`. The run lister is
+  unchanged.
+
+#### The one known limit
+
+A number GitHub answers 404, 410 or 301 for is taken as "not an item" and,
+once an item above it has been found, is not looked at again. If GitHub
+later serves an item under that number (replication delay, an account
+hidden and later restored), it is not reported.
+
 ### 2. The `github-poll` source, later
 
 When Station wants Telltale to own timing as well, add one source per
