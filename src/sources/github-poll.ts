@@ -1645,8 +1645,10 @@ function onePerKey(observations: readonly GitHubPollObservation[]): GitHubPollOb
  *
  * Delivery is at least once. A run is recorded after its event was taken by
  * every subscriber: one that rejects it leaves no record, and the run is
- * delivered again at the next look, while the records of runs already
- * delivered in this look are written before the failure goes on.
+ * emitted again on a later look where it is on the page, valid and still
+ * fresh, while the records of runs already delivered in this look are
+ * written before the failure goes on. A record whose write fails after the
+ * emit leaves the same: no record, and the run is emitted again.
  */
 function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, files: readonly (string | undefined)[], maxEventAgeMs: number) {
   return async (signal: AbortSignal): Promise<void> => {

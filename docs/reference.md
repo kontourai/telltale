@@ -229,11 +229,7 @@ For workflow runs:
   (every subscriber took it) it writes the array with the attempt added.
   Records are never deleted and never rewritten except to add an attempt:
   there is no `seen` map, no forgetting by time and no limit on how many are
-  kept. **A run the source has delivered is never delivered again**, whatever
-  the clock does, however the page changes, across restarts, given a store that
-  keeps what it is told to keep; across an upgrade from 0.1.0, 0.1.1 or 0.1.2 the
-  promise is the narrower one under "An older store". A fresh valid run on the
-  page that has not been delivered is delivered. Within one look a key is
+  kept. **An attempt whose record is stored is never emitted again**, whatever the clock does, however the page changes, across restarts. The record is stored after the emit, so delivery is at least once: an attempt whose record's write fails after every subscriber took it has no record and is emitted again. A record is also written without an emit at the baseline and on the upgrade look, below; across an upgrade from 0.1.0, 0.1.1 or 0.1.2 the promise is the narrower one under "An older store". A fresh valid run on the page with no record is emitted, except on those two looks. Within one look a key is
   handled once: when two listings hold the run, or one run with two times,
   the valid copy with the newest `updated_at` is the one.
 - **The `poll` record** is `{ v: 3, cursor, refused }`. `cursor`
@@ -247,16 +243,12 @@ For workflow runs:
   refusals already reported (same reason and run time: once), each kept only
   while its key is on a listing of this look; one on no listing is dropped, and
   no time is involved. `refused` is changed, added to and dropped from, only by
-  a look in which every emit succeeded: a failed look leaves the stored record
-  exactly as it was (the refusals it reported are reported again at the next
-  look). The memory the source holds between looks is bounded by one page.
+  a look in which every emit succeeded: a failed look writes no refusal (the refusals it reported are reported again at the next look) and leaves the stored `poll` record as it was, except that an upgrade look's commit, once written, stays. The memory the source holds between looks is bounded by one page.
 - **The first look** with no `poll` record, without `backfill`, is the baseline:
   every valid run on the page is recorded as delivered without being emitted.
-  The baseline is the look whose `poll` record is written: if a write fails
-  first, the next look is the baseline, on the page it then sees, as in 0.1.2.
+  A baseline look that fails before its `poll` record is written is followed by another baseline look, on the page it then sees; the records the failed one wrote stay, so a run it recorded is not emitted when it comes back.
   With `backfill`, fresh runs are emitted and recorded.
-- **A subscriber that rejects an event** leaves that run without a record, so
-  it is delivered again at the next look (at least once). The records of runs
+- **A subscriber that rejects an event** leaves that run without a record, so it is emitted again on a later look where it is on the page, valid and still fresh (at least once). The records of runs
   delivered earlier in the same look are written before the failure goes on.
 - **An older store.** A `poll` record with no `v` was written by 0.1.0, 0.1.1
   or 0.1.2, which forgot delivered keys below their cursor less the overlap
@@ -273,7 +265,7 @@ For workflow runs:
   `updated_at` older than `max(old cursor, observedAt − maxEventAgeMs) −
   CURSOR_OVERLAP_MS` is recorded as delivered without being emitted (an old
   record whose cursor has no number leaves nothing out); (5) deliver the rest as
-  in any look. After the commit nothing is recorded silently again and there is no upgrade look to repeat. A failure after it never records a run as delivered that was not: a run left without a record (a rejected event, or a silent record whose write failed) is delivered on a later look where it is on the page, valid and still fresh, by the ordinary rule; one that leaves the page or ages past the freshness window before that look is not, as for any run. Before the commit (a failed carry, or a failed commit write) the next look is a full upgrade look on the page it then sees: what is left out is decided by the look that commits, so a run that arrived in between and is older than the old cursor less the overlap is left out, as the old version would have left it out on that look. **An attempt the old store still remembers is never delivered again. On the first look after the upgrade, for runs that both versions admit, the source emits exactly the runs the old version would have emitted on that look.** Limits: (a) a run the old version delivered and had already forgotten, and that is absent from the page, invalid or stale on that first look, is delivered once more if it later appears valid and fresh (a stale one only if the clock is set back); nothing of the old store is kept to tell it from a run never seen. (b) A run the old version would have delivered again on that look (its `updated_at` changed, or the clock was set back) is delivered again. (c) 0.1.0 and 0.1.1 refused a repository whose configured name differs from GitHub's only by case; from 0.1.2 on such runs are admitted, so the comparison with those two versions holds for rows both admit.
+  in any look. On the looks after the one that commits, nothing is recorded silently and there is no upgrade look to repeat. If the committing look fails part-way, what it had written stays: the commit, and any silent record already written (which leaves that run out for good, as intended). A run left without a record (a rejected event, or a silent record whose write failed) is emitted on any later look where it is on the page, valid and still fresh, by the ordinary rule. Before the commit (a failed carry, or a failed commit write) the next look is a full upgrade look on the page it then sees: what is left out is decided by the look that commits, so a run that arrived in between and is older than the old cursor less the overlap is left out, as the old version would have left it out on that look. **An attempt the old store still remembers is never delivered again. On an upgrade look that completes, for runs that both versions admit, the source emits exactly the runs the old version would have emitted on that look.** Limits: (a) a run the old version delivered and had already forgotten, and that gets no record on the upgrade look (it is absent from the page, invalid or stale then), is emitted once more if it later appears on the page valid and fresh; nothing of the old store is kept to tell it from a run never seen. (b) A run the old version would have delivered again on that look (its `updated_at` changed, or the clock was set back) is delivered again. (c) 0.1.0 and 0.1.1 refused a repository whose configured name differs from GitHub's only by case; from 0.1.2 on such runs are admitted, so the comparison with those two versions holds for rows both admit.
 - **Damaged state stops the look**, with "the stored poll state is damaged",
   before anything is delivered: a `poll` record that is not a plain object
   with own data members of the shapes above (`v` absent, for an old record,
