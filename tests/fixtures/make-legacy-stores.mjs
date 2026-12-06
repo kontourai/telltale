@@ -1,6 +1,9 @@
 // Builds tests/fixtures/legacy-stores.json: the `poll` state the REAL workflow-run
 // source of 0.1.0, 0.1.1 and 0.1.2 leaves behind, produced by building each
-// release's source from its git tag and running it against a scripted GitHub.
+// release's source from its git tag and running it against a scripted GitHub,
+// and what that same old source emits on one more look under each of the
+// `variations` below (page and clock). The tests replay the variations on the
+// new source, on the same store, and compare.
 //
 //   node tests/fixtures/make-legacy-stores.mjs
 //
@@ -43,6 +46,30 @@ const run = (id, updatedMs) => ({
   updated_at: iso(updatedMs),
 });
 
+/**
+ * One more look, on a page and a clock of its own, after the scenario above. `t`
+ * is seconds from T0 (updated_at), `start` the clock, in seconds from T0. `attempt`
+ * defaults to 1; `badSha` makes a row malformed.
+ */
+const MIN = 60;
+const variations = [
+  { name: "no clock change: the forgotten run still on the page, a new run", start: 20 * MIN, runs: [{ id: 1, t: 1 * MIN }, { id: 2, t: 14 * MIN }, { id: 3, t: 20 * MIN }] },
+  { name: "two hours on, the forgotten run still on the page, a new run", start: 120 * MIN, runs: [{ id: 1, t: 1 * MIN }, { id: 2, t: 14 * MIN }, { id: 4, t: 100 * MIN }] },
+  { name: "the forgotten run again with a newer time", start: 30 * MIN, runs: [{ id: 1, t: 16 * MIN }, { id: 2, t: 14 * MIN }] },
+  { name: "a run never seen, older than the overlap, shows up", start: 30 * MIN, runs: [{ id: 2, t: 14 * MIN }, { id: 50, t: 3 * MIN }] },
+  { name: "runs at and just before the overlap boundary (cursor less ten minutes)", start: 30 * MIN, runs: [{ id: 51, t: 4 * MIN }, { id: 52, t: 4 * MIN - 1 }, { id: 2, t: 14 * MIN }] },
+  { name: "the clock set back to +10 minutes", start: 10 * MIN, runs: [{ id: 1, t: 1 * MIN }, { id: 2, t: 14 * MIN }, { id: 6, t: 9 * MIN }] },
+  { name: "the clock set back to before the scenario", start: -3 * 60 * MIN, runs: [{ id: 1, t: 1 * MIN }, { id: 7, t: -3.5 * 60 * MIN }, { id: 8, t: -3 * 60 * MIN - 30 }] },
+  { name: "the clock far forward: everything stale but one run", start: 100 * 60 * MIN, runs: [{ id: 1, t: 1 * MIN }, { id: 2, t: 14 * MIN }, { id: 9, t: 99 * 60 * MIN }] },
+  { name: "the clock at the edge of the window", start: 72 * 60 * MIN + 5 * MIN, runs: [{ id: 2, t: 14 * MIN }, { id: 10, t: 4 * MIN + 30 }, { id: 11, t: 5 * MIN }] },
+  { name: "a second attempt of a delivered run, and a first attempt of a new one", start: 25 * MIN, runs: [{ id: 2, t: 20 * MIN, attempt: 2 }, { id: 2, t: 14 * MIN }, { id: 12, t: 22 * MIN }] },
+  { name: "a malformed row among fresh runs", start: 25 * MIN, runs: [{ id: 13, t: 20 * MIN, badSha: true }, { id: 14, t: 21 * MIN }] },
+  { name: "an empty page", start: 25 * MIN, runs: [] },
+  { name: "several runs older than the overlap and several newer", start: 40 * MIN, runs: [{ id: 20, t: 2 * MIN }, { id: 21, t: 3 * MIN }, { id: 22, t: 5 * MIN }, { id: 23, t: 30 * MIN }, { id: 1, t: 1 * MIN }] },
+];
+
+const rowOf = ({ id, t, attempt = 1, badSha = false }) => ({ ...run(id, T0 + t * 1000), run_attempt: attempt, ...(badSha ? { head_sha: "bad" } : {}) });
+
 const page = (now) => {
   const runs = [];
   if (now >= T0 + 5 * MINUTE) runs.push(run(1, T0 + 1 * MINUTE));
@@ -51,6 +78,7 @@ const page = (now) => {
 };
 
 const stores = {};
+const oldEmits = {};
 for (const version of ["0.1.0", "0.1.1", "0.1.2"]) {
   const work = mkdtempSync(join(tmpdir(), `telltale-${version}-`));
   try {
@@ -74,10 +102,30 @@ for (const version of ["0.1.0", "0.1.1", "0.1.2"]) {
     if (delivered.join() !== "workflow_run:1:1:completed,workflow_run:2:1:completed") throw new Error(`${version}: delivered ${delivered}`);
     stores[version] = Object.fromEntries(state.keys().map((key) => [key, state.get(key)]));
     await host.close();
+    // The same old source, one more look on each variation, from a copy of that store.
+    oldEmits[version] = {};
+    for (const variation of variations) {
+      const copy = new InMemoryStateStore();
+      for (const [key, value] of Object.entries(stores[version])) copy.set(key, structuredClone(value));
+      const later = new ManualClock(T0 + variation.start * 1000);
+      const again = new TelltaleHost({ clock: later, state: copy, random: () => 0.5 });
+      const rows = variation.runs.map(rowOf);
+      again.add({
+        id: "ci",
+        type: "github-poll",
+        options: { repository: REPO, every: "5m" },
+        bindings: { fetch: async () => new Response(JSON.stringify({ total_count: rows.length, workflow_runs: rows })) },
+      });
+      const emitted = [];
+      await again.subscribe("ci", (event) => void emitted.push(event.dedupKey));
+      await later.advance(0);
+      oldEmits[version][variation.name] = emitted.sort();
+      await again.close();
+    }
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
 }
 mkdirSync(here, { recursive: true });
-writeFileSync(join(here, "legacy-stores.json"), `${JSON.stringify({ T0, repository: REPO, stores }, null, 2)}\n`);
+writeFileSync(join(here, "legacy-stores.json"), `${JSON.stringify({ T0, repository: REPO, stores, variations, oldEmits }, null, 2)}\n`);
 console.log(Object.keys(stores).join(", "));

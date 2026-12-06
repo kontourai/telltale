@@ -370,7 +370,7 @@ const upgradedAt = T0 + 20 * MINUTE;
 const page = (...extra) => [row(1, T0 + MINUTE), row(2, T0 + 14 * MINUTE), ...extra];
 
 for (const version of Object.keys(LEGACY.stores)) {
-  test(`upgrade from ${version}: a delivered, forgotten key on the page is not emitted; a run newer than the legacy cursor is, once; the record is v 3`, async () => {
+  test(`upgrade from ${version}: a delivered, forgotten run still fresh on the page is not emitted, then or later; a newer run is, once; the record is v 3 with nothing of the old store kept`, async () => {
     assert.equal(Object.keys(LEGACY.stores[version])[0], `${(await prefixFor({}))}poll`, "the fixture's state keys are the ones this source uses");
     const state = await legacyStore(version);
     const N = row(3, T0 + 20 * MINUTE);
@@ -378,26 +378,37 @@ for (const version of Object.keys(LEGACY.stores)) {
     const source = liveSource({ state, start: upgradedAt, listed: () => listed });
     const { events, refusals } = await begin(source);
     assert.deepEqual([keysOf(events), refusals.length], [[keyOf(3)], 0]);
-    assert.deepEqual(source.runRecords(), { 1: [1], 2: [1], 3: [1] }, "run 1 was passed over, run 2 carried over, run 3 delivered");
+    assert.deepEqual(source.runRecords(), { 1: [1], 2: [1], 3: [1] }, "run 1 was left out, run 2 carried over, run 3 delivered");
     assert.equal(source.poll().v, 3);
-    assert.equal(source.poll().legacyBefore, T0 + 14 * MINUTE - CURSOR_OVERLAP_MS, "its cursor less the overlap, kept in the record");
-    assert.ok(!("seen" in source.poll()));
+    assert.deepEqual(Object.keys(source.poll()).sort(), ["cursor", "refused", "v"], "nothing of the old store is remembered");
     let writes = 0;
     const set = state.set.bind(state);
     state.set = (...args) => (writes++, set(...args));
     await source.clock.advance(5 * MINUTE);
     await source.clock.advance(5 * MINUTE);
     assert.deepEqual([keysOf(events), writes], [[keyOf(3)], 0], "the next looks do nothing special");
-    // legacyBefore stays in the record for good: a run the old version forgot that only now shows on the page is still passed over.
+    // Later looks, a day on included: run 1 is never emitted; a run never seen before, older than the old cursor, is.
     listed.push(row(77, T0 + 3 * MINUTE), row(4, T0 + 30 * MINUTE));
     await source.clock.advance(15 * MINUTE);
-    assert.deepEqual(keysOf(events), [keyOf(3), keyOf(4)], "the run at +3m is older than legacyBefore: not emitted; the run at +30m is");
-    assert.equal(source.poll().legacyBefore, T0 + 14 * MINUTE - CURSOR_OVERLAP_MS, "and the record was rewritten with it");
-    assert.deepEqual(source.runRecords()[77], [1]);
+    for (let i = 0; i < 5; i++) await source.clock.advance(5 * HOUR);
+    assert.deepEqual(keysOf(events), [keyOf(3), keyOf(77), keyOf(4)], "run 1 never; the unseen older run 77 is emitted on a later look; run 4 too");
   });
 }
 
-test("upgrade: the same run in two listings on both sides of legacyBefore is emitted, on the newest copy; both before it, passed over", async () => {
+test("upgrade: the runs the new source emits on the upgrade look are the ones the old source emits on that look, over every variation of page and clock", async () => {
+  assert.ok(LEGACY.variations.length >= 10);
+  for (const version of Object.keys(LEGACY.stores)) {
+    for (const variation of LEGACY.variations) {
+      const state = await legacyStore(version);
+      const rows = variation.runs.map(({ id, t, attempt, badSha }) => row(id, T0 + t * 1000, { attempt, sha: badSha ? "bad" : undefined }));
+      const source = liveSource({ state, start: T0 + variation.start * 1000, listed: () => rows });
+      const { events } = await begin(source);
+      assert.deepEqual(keysOf(events).sort(), LEGACY.oldEmits[version][variation.name], `${version}: ${variation.name}`);
+    }
+  }
+});
+
+test("upgrade: the same run in two listings on both sides of the old cutoff is emitted, on the newest copy; both before it, left out", async () => {
   const options = { workflowFiles: ["a.yml", "b.yml"] };
   const state = await legacyStore("0.1.1", options);
   const copies = {
@@ -411,13 +422,37 @@ test("upgrade: the same run in two listings on both sides of legacyBefore is emi
   assert.deepEqual(Object.keys(source.runRecords()).sort(), ["1", "2", "98", "99"]);
 });
 
-test("upgrade: interrupted after step (a) and after step (b), then retried, it gives the same result", async () => {
+test("upgrade: an upgrade look whose emit fails writes no silent record and no v 3, and the retried look is an upgrade look again", async () => {
+  const N = row(3, T0 + 20 * MINUTE);
+  const state = await legacyStore("0.1.1");
+  const pollKey = state.keys().find((k) => k.endsWith(":poll"));
+  const legacyRecord = structuredClone(state.get(pollKey));
+  const source = liveSource({ state, start: upgradedAt, listed: () => page(N) });
+  let rejecting = true;
+  const taken = [];
+  await source.host.subscribe("ci", (event) => {
+    if (rejecting) throw new Error("subscriber down");
+    taken.push(event.dedupKey);
+  });
+  await source.clock.advance(0);
+  assert.equal(source.host.status("ci").state, "failing");
+  assert.deepEqual(state.get(pollKey), legacyRecord, "the poll record stays as it was");
+  assert.deepEqual(source.runRecords(), { 2: [1] }, "only what the old record held is carried; run 1 is not recorded silently, run 3 was not taken");
+  rejecting = false;
+  for (let i = 0; i < 8; i++) await source.clock.advance(30 * MINUTE);
+  assert.deepEqual(taken, [keyOf(3)], "the rejected attempt is delivered at a later look, once");
+  assert.equal(source.poll().v, 3);
+  assert.deepEqual(source.runRecords(), { 1: [1], 2: [1], 3: [1] }, "and the retried look left run 1 out, as the first would have");
+});
+
+test("upgrade: a store failing during the upgrade look, at any write, then retried, gives the same events and the same store", async () => {
   const N = row(3, T0 + 20 * MINUTE);
   const snapshot = (state) => Object.fromEntries(state.keys().sort().map((k) => [k.replace(/^.*:(poll|run:\d+)$/, "$1"), state.get(k)]));
   const reference = liveSource({ state: await legacyStore("0.1.1"), start: upgradedAt, listed: () => page(N) });
   const base = await begin(reference);
   await reference.clock.advance(30 * MINUTE);
-  for (const [name, failOn] of [["after nothing was written (the first write fails)", 1], ["after (a) and (b), before (c) (the poll record's write fails)", 2]]) {
+  // The writes of the upgrade look, in order: run 2 (carried), run 3 (after its emit), run 1 (silent), the poll record.
+  for (const failOn of [1, 3, 4]) {
     const state = await legacyStore("0.1.1");
     let writes = 0;
     const set = state.set.bind(state);
@@ -427,19 +462,18 @@ test("upgrade: interrupted after step (a) and after step (b), then retried, it g
     };
     const source = liveSource({ state, start: upgradedAt, listed: () => page(N) });
     const { events } = await begin(source);
-    assert.equal(events.length, 0, `${name}: nothing was delivered before the interruption`);
-    assert.equal(source.host.status("ci").state, "failing", name);
+    assert.equal(source.host.status("ci").state, "failing", `write ${failOn}`);
     for (let i = 0; i < 8; i++) await source.clock.advance(30 * MINUTE);
-    assert.deepEqual(keysOf(events), keysOf(base.events), `${name}: the same events`);
-    assert.equal(source.host.status("ci").state, "running", name);
+    assert.deepEqual(keysOf(events), keysOf(base.events), `write ${failOn}: the same events, each once`);
+    assert.equal(source.host.status("ci").state, "running", `write ${failOn}`);
     const [a, b] = [snapshot(state), snapshot(reference.state)];
     delete a.poll.cursor;
     delete b.poll.cursor;
-    assert.deepEqual(a, b, `${name}: the same store`);
+    assert.deepEqual(a, b, `write ${failOn}: the same store`);
   }
 });
 
-test("upgrade: an old record whose cursor has no number has nothing to protect (a limit carried over from the old versions)", async () => {
+test("upgrade: an old record whose cursor has no number has nothing to leave out (a limit carried over from the old versions)", async () => {
   const old = row(1, T0 + MINUTE);
   const state = await legacyStore("0.1.1");
   const key = state.keys().find((k) => k.endsWith(":poll"));
@@ -447,7 +481,7 @@ test("upgrade: an old record whose cursor has no number has nothing to protect (
   const source = liveSource({ state, start: upgradedAt, listed: () => [old] });
   const { events } = await begin(source);
   assert.deepEqual(keysOf(events), [keyOf(1)]);
-  assert.ok(!("legacyBefore" in source.poll()));
+  assert.deepEqual(Object.keys(source.poll()).sort(), ["cursor", "refused", "v"]);
 });
 
 test("upgrade: an old record with no cursor at all is not the first look: its starting point was taken long ago", async () => {
@@ -496,8 +530,14 @@ test("damaged state stops the look before anything is delivered", async () => {
     "a refusal with a text time": poll({ ...ok, refused: { [keyOf(1)]: { as: "stale_event:5", at: "5" } } }),
     "a refusal with an infinite time": poll({ ...ok, refused: { [keyOf(1)]: { as: "x", at: Number.NaN } } }),
     "a refusal entry that is a Map": poll({ ...ok, refused: { [keyOf(1)]: new Map() } }),
+    "a legacyBefore that is a number (no release wrote it)": poll({ ...ok, legacyBefore: 5 }),
     "a legacyBefore that is text": poll({ ...ok, legacyBefore: "5" }),
     "a legacyBefore that is null": poll({ ...ok, legacyBefore: null }),
+    "a seen map holding an own key named __proto__": poll({ seen: JSON.parse('{"__proto__": 0}'), refused: {}, cursor: { cursorMs: T0 } }),
+    "a seen key with an attempt beyond the safe range": poll({ seen: { "workflow_run:1:9007199254740992:completed": 5 }, refused: {}, cursor: { cursorMs: T0 } }),
+    "a seen key with a run id beyond the safe range": poll({ seen: { "workflow_run:9007199254740993:1:completed": 5 }, refused: {}, cursor: { cursorMs: T0 } }),
+    "refused with an own key named __proto__": poll({ ...ok, refused: JSON.parse('{"__proto__": {"as": "x", "at": 1}}') }),
+    "refused under a key that names no run": poll({ ...ok, refused: { "not a key": { as: "x", at: 1 } } }),
     "an old record with a null seen time": poll({ seen: { [keyOf(1)]: null }, refused: {}, cursor: { cursorMs: T0 } }),
     "an old record with a seen key that is no run": poll({ seen: { "workflow_run:x:1:completed": 5 }, refused: {}, cursor: { cursorMs: T0 } }),
     "an old record with seen as a Map": poll({ seen: new Map(), refused: {} }),
@@ -526,7 +566,7 @@ test("damaged state stops the look before anything is delivered", async () => {
     assert.equal(written, Object.keys(records).length, `${what}: nothing was written`);
   }
   const fine = {
-    "negative and pre-epoch times": { poll: { v: 3, cursor: { cursorMs: -1e12 }, refused: { [keyOf(1)]: { as: "stale_event:-5", at: -5 } }, legacyBefore: -3 }, "run:7": [1, 2, 9007199254740991] },
+    "negative and pre-epoch times": { poll: { v: 3, cursor: { cursorMs: -1e12 }, refused: { [keyOf(1)]: { as: "stale_event:-5", at: -5 } } }, "run:7": [1, 2, 9007199254740991] },
     "an old record": { poll: { seen: { [keyOf(1)]: 5 }, refused: { [keyOf(2)]: { as: "x", at: 5 } }, cursor: { cursorMs: 5 } } },
   };
   for (const [what, records] of Object.entries(fine)) {
@@ -607,7 +647,11 @@ test("a quiet look writes nothing at all, on an empty page and on a page of know
   }
 });
 
-test("the effective cursor, after a restart too, is what it would be had it been stored at every look", async () => {
+// The equivalence holds while the clock does not go back and each accepted run is recorded at its first
+// look, which is what this sequence does. After a backward clock the source's effective cursor can be lower
+// than one stored at every look (which keeps the larger bound), so a look may report `partial` where that
+// model would report `ok`; delivery is unaffected, because delivery is decided by the records.
+test("the effective cursor, after a restart too, is what it would be had it been stored at every look (a clock that does not go back)", async () => {
   const options = { maxEventAgeHours: 1 };
   const PER_PAGE = 20;
   // Looks every 5 minutes: quiet, a run, quiet, a stale row turning up, a burst that fills the page, quiet again.
@@ -669,4 +713,71 @@ test("the step gets the newer of the stored cursor and the freshness bound at ev
   for (let look = 0; look < 6; look++) await source.clock.advance(5 * MINUTE);
   assert.deepEqual(refusals, []);
   assert.equal(source.poll().cursor.cursorMs, T0 - HOUR, "and the stored cursor was not rewritten to the moving bound");
+});
+
+// ---- fix round 1 ---------------------------------------------------------------------------------------
+
+test("refusals are committed only by a look in which every emit succeeded: ten failed looks, each with a different malformed row, leave the stored refused as it was", async () => {
+  const N = row(1, T0 + 2 * MINUTE);
+  let looks = 0;
+  const listed = () => {
+    looks++;
+    return looks === 1 ? [] : [N, { ...row(100 + looks, T0 + 3 * MINUTE), head_sha: "bad" }];
+  };
+  const source = liveSource({ listed, start: T0 + 10 * MINUTE });
+  const taken = [];
+  let rejecting = false;
+  await source.host.subscribe("ci", (event) => {
+    if (rejecting) throw new Error("subscriber down");
+    taken.push(event.dedupKey);
+  });
+  await source.clock.advance(0);
+  const before = JSON.stringify(source.poll());
+  rejecting = true;
+  for (let i = 0; i < 10; i++) await source.clock.advance(HOUR);
+  assert.ok(looks >= 11, `ten more looks happened (${looks})`);
+  assert.equal(source.host.status("ci").state, "failing");
+  assert.equal(JSON.stringify(source.poll()), before, "the stored record is exactly what it was");
+  assert.deepEqual(Object.keys(source.poll().refused), [], "no refusal accumulated");
+  rejecting = false;
+  for (let i = 0; i < 4; i++) await source.clock.advance(HOUR);
+  assert.equal(source.host.status("ci").state, "running");
+  assert.equal(Object.keys(source.poll().refused).length, 1, "the next successful look commits the refusal of the row then on the page");
+});
+
+test("a known attempt that comes back with a newer updated_at changes nothing and writes nothing", async () => {
+  let listed = [];
+  const source = liveSource({ listed: () => listed });
+  const { events } = await begin(source);
+  listed = [row(1, T0 + 2 * MINUTE)];
+  await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(keysOf(events), [keyOf(1)]);
+  const writes = [];
+  const set = source.state.set.bind(source.state);
+  source.state.set = (key, value) => (writes.push(key), set(key, value));
+  const before = JSON.stringify(source.poll());
+  listed = [row(1, T0 + 30 * MINUTE)];
+  for (let i = 0; i < 6; i++) await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(writes, [], "no poll write, no run write");
+  assert.equal(JSON.stringify(source.poll()), before);
+  assert.equal(events.length, 1);
+});
+
+test("the record of every run id on the raw pages is checked before anything is delivered, a stale row's included", async () => {
+  const ok = { v: 3, cursor: { cursorMs: T0 }, refused: {} };
+  const stale = row(55, T0 - 100 * HOUR);
+  const fresh = row(56, T0 + 10 * MINUTE);
+  const source = await withRecords({ poll: ok, "run:55": [2, 1] }, { listed: () => [stale, fresh] });
+  const { events, refusals } = await collect(source.host, "ci");
+  await source.clock.advance(0);
+  assert.deepEqual([events.length, refusals.length], [0, 0], "the fresh run was not emitted");
+  assert.match(source.host.status("ci").error, /stored poll state is damaged/);
+  assert.deepEqual(source.state.keys().filter((k) => /:run:56$/.test(k)), [], "and nothing was recorded for it");
+  // The same for a run only the old record names.
+  const old = await withRecords({ poll: { seen: { [keyOf(9)]: T0 }, refused: {}, cursor: { cursorMs: T0 } }, "run:9": "damaged" }, { listed: () => [fresh] });
+  const two = await collect(old.host, "ci");
+  await old.clock.advance(0);
+  assert.equal(two.events.length, 0);
+  assert.match(old.host.status("ci").error, /stored poll state is damaged/);
+  assert.equal(old.state.get(old.state.keys().find((k) => k.endsWith(":poll"))).seen !== undefined, true, "the old record was not touched");
 });

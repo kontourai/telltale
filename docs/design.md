@@ -343,7 +343,7 @@ A refusal is remembered apart from delivered runs, by reason and run time: it
 is reported once, and it never stops a later valid observation of the same
 run (a future-dated run is delivered once time catches up). The freshness
 floor is applied at each look rather than stored: the step gets the newer of the stored cursor and the bound, so a cursor that is only the moving bound is
-not written, and a look that delivers nothing and changes no refusal writes
+not written (the stored cursor plus the bound is the cursor of a model that stores the step's cursor at every look when the clock does not go back and each accepted run is recorded at its first look; after a backward clock a look may report `partial` where that model would report `ok`, and delivery is unaffected, because delivery is decided by the records), and a look that delivers nothing and changes no refusal writes
 nothing, as in 0.1.1. The cursor is written when none is stored yet or when an
 accepted run moved it.
 
@@ -354,20 +354,22 @@ act on. Each delivered run is recorded under its own state key, `run:<id>`, as
 the ascending attempts delivered, before and after every emit: the source
 reads the record, emits only an attempt that is not in it, and adds the
 attempt after every subscriber took the event. The records are never deleted;
-the `poll` record, `{ v: 3, cursor, refused, legacyBefore? }`, holds only
+the `poll` record, `{ v: 3, cursor, refused }`, holds only
 what one page bounds. One key per run, not one map, because a map grows with
 every run and has to be read and written whole at every look, while a record
 is read for the runs on the page and written once, when its run is delivered.
 The cost is storage: one small record per delivered run, not pruned.
 
-An older `poll` record (no `v`) forgot keys by time. It is upgraded in place
-in three steps, each safe to repeat: its remaining keys become records, its
-cursor less the overlap becomes `legacyBefore` (kept for good, because the
-runs the old version forgot stay on the page for as long as the page keeps
-them), and the record is written as `v: 3`. A valid run on the page with no
-record and a newest copy older than `legacyBefore` is taken as delivered
-without being emitted. The trust model, the damaged-state rule and the limits
-are in the reference.
+An older `poll` record (no `v`) forgot keys by time. Nothing can tell, after
+the fact, a run it delivered and forgot from one it never saw, so no time is
+kept for good: a time kept for good replayed the first when the clock was set
+back and swallowed the second when it showed up later. The upgrade look
+instead carries the attempts the old record still remembers into records and
+leaves out, for that one look, exactly what the old version would have left
+out at that look; the silent records and the `v: 3` record are written only
+after every emit of the look succeeded, so a failed look is repeated as an
+upgrade look. The claim is therefore narrow: **an attempt the old store still remembers is never delivered again. On the first look after the upgrade the source leaves out exactly what the old version would have left out on that look. A run the old version delivered and had already forgotten can be delivered once more only where the old version itself would have delivered it again on that look (its `updated_at` changed, or the clock was set back).** The trust model, the
+damaged-state rule and the limits are in the reference.
 
 **Divergence, on purpose:** Station's poller processes the first page inside
 the 72-hour freshness window. Pine's rule is that setting a source up reports

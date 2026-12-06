@@ -1456,8 +1456,8 @@ export interface GitHubPollBindings {
  * good under its own state key, `run:<id>`, whose value is the ascending list of
  * the attempts delivered: nothing is ever forgotten, so no sequence of clocks,
  * pages or restarts can make the source deliver a run it has delivered. The
- * `poll` record holds only what is bounded by one page: the cursor, the
- * refusals already reported for rows on the last page, and `legacyBefore`.
+ * `poll` record holds only what is bounded by one page: the cursor and the
+ * refusals already reported for rows on the last page.
  *
  * Trust model: GitHub's API is trusted for what it reports; the untrusted
  * party is a fork's owner or an outside contributor, who choose the strings
@@ -1477,25 +1477,19 @@ interface PollRecord {
   /**
    * Refusals already reported, by key: what was refused (reason and run time)
    * and the run time. Kept while the key is on a listing of the look, dropped
-   * when it is on none. Apart from the delivery records: a refused observation
-   * must not stop a later valid one of the same run (a future-dated run that
-   * time catches up with) from being delivered.
+   * when it is on none; changed only by a look in which every emit succeeded.
+   * Apart from the delivery records: a refused observation must not stop a
+   * later valid one of the same run (a future-dated run that time catches up
+   * with) from being delivered.
    */
   refused: Record<string, { as: string; at: number }>;
-  /**
-   * Set when a record of 0.1.0, 0.1.1 or 0.1.2 was upgraded, from its cursor
-   * less the overlap, and kept for good. Those versions forgot delivered keys
-   * below it while the runs could still be fresh and on the page, so a valid
-   * run on the page with no record whose newest copy is older than this is
-   * taken as delivered, without being emitted.
-   */
-  legacyBefore?: number;
 }
 
 /** What 0.1.0, 0.1.1 and 0.1.2 stored under `poll`: keys delivered, forgotten by time. */
 interface LegacyPollRecord {
   cursor?: GitHubPollCursor;
-  seen: Record<string, number>;
+  /** The keys it still held, validated: each names a run id and an attempt. */
+  seen: readonly string[];
   refused: Record<string, { as: string; at: number }>;
 }
 
@@ -1503,11 +1497,18 @@ const DAMAGED_STATE = "the stored poll state is damaged; clear its state to star
 const isFiniteTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const runRecordKey = (id: string) => `run:${id}`;
 const RUN_KEY = /^workflow_run:([1-9][0-9]{0,15}):([1-9][0-9]{0,15}):completed$/;
+/** A key a refusal can be kept under: the run id and the attempt are numbers, or `invalid` for a row that has none. */
+const REFUSAL_KEY = /^workflow_run:(?:[1-9][0-9]{0,15}|invalid):(?:[1-9][0-9]{0,15}|invalid):completed$/;
+const canonicalSafe = (digits: string) => Number.isSafeInteger(Number(digits)) && String(Number(digits)) === digits;
 
-/** The run id and attempt a semantic key names, or undefined for a row that has none (an invalid id or attempt). */
+/**
+ * The run id and attempt a semantic key names, or undefined for a row that has
+ * none (an invalid id or attempt). Both are canonical decimal positive safe
+ * integers: sixteen digits are not always one.
+ */
 function parseRunKey(key: string): { id: string; attempt: number } | undefined {
   const match = RUN_KEY.exec(key);
-  return match ? { id: match[1] as string, attempt: Number(match[2]) } : undefined;
+  return match && canonicalSafe(match[1] as string) && canonicalSafe(match[2] as string) ? { id: match[1] as string, attempt: Number(match[2]) } : undefined;
 }
 
 /**
@@ -1529,17 +1530,22 @@ function ownMembers(value: unknown, allowed: readonly string[]): Record<string, 
   return members;
 }
 
-/** The members of a map whose values are all of one shape: own data members, any names. */
-function ownEntries(value: unknown): Record<string, unknown> | undefined {
+/**
+ * The own members of a plain object that serves as a map, as a Map: assigning
+ * to a plain object would lose an own key named `__proto__`, and a key that is
+ * not seen cannot be refused. Undefined for anything that is not a plain
+ * object with own, enumerable data members and string names.
+ */
+function ownEntries(value: unknown): Map<string, unknown> | undefined {
   if (typeof value !== "object" || value === null || types.isProxy(value) || Array.isArray(value)) return undefined;
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) return undefined;
-  const entries: Record<string, unknown> = {};
+  const entries = new Map<string, unknown>();
   for (const key of Reflect.ownKeys(value)) {
     if (typeof key !== "string") return undefined;
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (descriptor === undefined || !("value" in descriptor) || descriptor.enumerable !== true) return undefined;
-    entries[key] = descriptor.value;
+    entries.set(key, descriptor.value);
   }
   return entries;
 }
@@ -1548,9 +1554,9 @@ function checkedRefused(value: unknown): PollRecord["refused"] | undefined {
   const entries = ownEntries(value);
   if (entries === undefined) return undefined;
   const refused: PollRecord["refused"] = {};
-  for (const [key, entry] of Object.entries(entries)) {
+  for (const [key, entry] of entries) {
     const members = ownMembers(entry, ["as", "at"]);
-    if (members === undefined || typeof members.as !== "string" || !isFiniteTime(members.at)) return undefined;
+    if (!REFUSAL_KEY.test(key) || members === undefined || typeof members.as !== "string" || !isFiniteTime(members.at)) return undefined;
     refused[key] = { as: members.as, at: members.at };
   }
   return refused;
@@ -1559,7 +1565,7 @@ function checkedRefused(value: unknown): PollRecord["refused"] | undefined {
 /**
  * The stored `poll` record, checked in full before anything is delivered. A
  * record with no `v` is one of 0.1.0, 0.1.1 or 0.1.2 (`{ seen, refused, cursor }`);
- * this version's is `{ v: 3, cursor, refused, legacyBefore? }`. Anything else is
+ * this version's is `{ v: 3, cursor, refused }`. Anything else (`legacyBefore` included, which no release wrote) is
  * damaged and stops the look: a record read wrongly would let a run through
  * again. Times are any finite number: the clock is injectable and may read
  * before 1970.
@@ -1570,7 +1576,7 @@ function checkedPoll(loaded: unknown): { legacy: LegacyPollRecord } | { current:
   const legacy = ownMembers(loaded, ["seen", "refused", "cursor"]);
   if (legacy !== undefined && !Object.hasOwn(legacy, "v")) {
     const seen = ownEntries(legacy.seen);
-    if (seen === undefined || !Object.entries(seen).every(([key, at]) => RUN_KEY.test(key) && isFiniteTime(at))) throw damaged();
+    if (seen === undefined || ![...seen].every(([key, at]) => parseRunKey(key) !== undefined && isFiniteTime(at))) throw damaged();
     const refused = legacy.refused === undefined ? {} : checkedRefused(legacy.refused);
     if (refused === undefined) throw damaged();
     let cursor: GitHubPollCursor | undefined;
@@ -1579,22 +1585,19 @@ function checkedPoll(loaded: unknown): { legacy: LegacyPollRecord } | { current:
       if (members === undefined || (Object.hasOwn(members, "cursorMs") && !isFiniteTime(members.cursorMs))) throw damaged();
       cursor = members.cursorMs === undefined ? {} : { cursorMs: members.cursorMs as number };
     }
-    return { legacy: { ...(cursor ? { cursor } : {}), seen: Object.fromEntries(Object.entries(seen).map(([k, v]) => [k, v as number])), refused } };
+    return { legacy: { ...(cursor ? { cursor } : {}), seen: [...seen.keys()], refused } };
   }
-  const members = ownMembers(loaded, ["v", "cursor", "refused", "legacyBefore"]);
+  const members = ownMembers(loaded, ["v", "cursor", "refused"]);
   if (members === undefined || members.v !== 3) throw damaged();
   const refused = checkedRefused(members.refused);
   if (refused === undefined) throw damaged();
-  if (Object.hasOwn(members, "legacyBefore") && !isFiniteTime(members.legacyBefore)) throw damaged();
   let cursor: GitHubPollCursor | undefined;
   if (members.cursor !== undefined) {
     const held = ownMembers(members.cursor, ["cursorMs"]);
     if (held === undefined || !isFiniteTime(held.cursorMs)) throw damaged();
     cursor = { cursorMs: held.cursorMs };
   }
-  return {
-    current: { v: 3, ...(cursor ? { cursor } : {}), refused, ...(members.legacyBefore === undefined ? {} : { legacyBefore: members.legacyBefore as number }) },
-  };
+  return { current: { v: 3, ...(cursor ? { cursor } : {}), refused } };
 }
 
 /** A `run:<id>` value: a plain array of positive safe integers, ascending, with no repeat. */
@@ -1661,7 +1664,10 @@ function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, file
     const stored = checkedPoll(await api.state.get("poll"));
     // The freshness bound moves with the clock, so it is applied at every look and not stored: the step
     // gets the newer of the stored cursor and the bound, which is the cursor it would have been given
-    // had the bound been stored at every look, and a look that finds nothing new writes nothing.
+    // had the bound been stored at every look, and a look that finds nothing new writes nothing. That
+    // equivalence holds while the clock does not go back and each accepted run is recorded at its first
+    // look; after a backward clock a look may report `partial` where a cursor stored every look would
+    // report `ok`. Delivery is unaffected: it is decided by the records, not the cursor.
     const bound = observedAt - maxEventAgeMs;
     const held = stored === undefined ? undefined : "legacy" in stored ? stored.legacy.cursor?.cursorMs : stored.current.cursor?.cursorMs;
     const step = githubPollStep({
@@ -1690,75 +1696,76 @@ function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, file
       attemptsOf.set(id, merged);
     };
 
-    // An older record: each step is safe to repeat if a later one fails.
-    let record: PollRecord;
-    if (stored !== undefined && "legacy" in stored) {
-      const old = stored.legacy;
-      // (a) the keys it still held become records,
-      const ids = new Map<string, number[]>();
-      for (const key of Object.keys(old.seen)) {
-        const parsed = parseRunKey(key) as { id: string; attempt: number };
-        ids.set(parsed.id, [...(ids.get(parsed.id) ?? []), parsed.attempt]);
-      }
-      for (const [id, attempts] of ids) await remember(id, attempts);
-      // (b) and what it forgot is covered by `legacyBefore`, kept for good,
-      const cursorMs = old.cursor?.cursorMs;
-      record = {
-        v: 3,
-        ...(cursorMs === undefined ? {} : { cursor: { cursorMs } }),
-        refused: old.refused,
-        ...(cursorMs === undefined ? {} : { legacyBefore: cursorMs - CURSOR_OVERLAP_MS }),
-      };
-      // (c) and only then is the record this version's.
-      await api.state.set("poll", record);
-    } else {
-      record = stored === undefined ? { v: 3, refused: {} } : { ...stored.current, refused: { ...stored.current.refused } };
+    // An older record (no `v`): this look is the upgrade look.
+    const upgrading = stored !== undefined && "legacy" in stored;
+    const old = upgrading ? stored.legacy : undefined;
+    const carried = new Map<string, number[]>();
+    for (const key of old?.seen ?? []) {
+      const parsed = parseRunKey(key) as { id: string; attempt: number };
+      carried.set(parsed.id, [...(carried.get(parsed.id) ?? []), parsed.attempt]);
     }
-    const first = stored === undefined;
+    // Before anything is written, delivered or recorded, the record of every run id on the raw pages
+    // (stale or refused rows included) and of every key the old record held is read and checked.
+    const pageIds = new Set(listings.flatMap((l) => (l.kind === "runs" ? l.runs.flatMap((r) => decimalId(isRecord(r) ? r.id : undefined) ?? []) : [])));
+    for (const id of new Set([...pageIds, ...carried.keys()])) await load(id);
+
+    // Upgrade, 1: every attempt the old record still remembers is carried into its record (safe to repeat).
+    for (const [id, attempts] of carried) await remember(id, attempts);
+    // Upgrade, 2: for this one look the source leaves out exactly what the old version would have left out
+    // at this look: a valid run with no record, older than the old cursor (or the bound) less the overlap.
+    // Nothing of it is kept after this look. An old record whose cursor has no number leaves nothing out.
+    const oldCursorMs = old?.cursor?.cursorMs;
+    const leaveBelow = oldCursorMs === undefined ? undefined : Math.max(oldCursorMs, bound) - CURSOR_OVERLAP_MS;
+    const record: PollRecord =
+      stored === undefined
+        ? { v: 3, refused: {} }
+        : old
+          ? { v: 3, ...(oldCursorMs === undefined ? {} : { cursor: { cursorMs: oldCursorMs } }), refused: { ...old.refused } }
+          : { ...(stored as { current: PollRecord }).current, refused: { ...(stored as { current: PollRecord }).current.refused } };
     const written = JSON.stringify(record);
+    const first = stored === undefined;
+    const baseline = first && !o.backfill;
 
     const chosen = onePerKey(step.observations);
-    // Every record the look needs is read, and checked, before anything is delivered.
+    // Taken as delivered without being emitted (the starting point, the upgrade look): recorded only once
+    // every emit of this look has succeeded, with the `poll` record.
+    const silent: { id: string; attempt: number; at: number }[] = [];
+    let newest = Number.NEGATIVE_INFINITY;
     for (const obs of chosen) {
       const parsed = parseRunKey(obs.semanticKey);
-      if (parsed) await load(parsed.id);
-    }
-    const baseline = first && !o.backfill;
-    let failure: { error: unknown } | undefined;
-    try {
-      for (const obs of chosen) {
-        const parsed = parseRunKey(obs.semanticKey);
-        // Delivered: nothing, whatever the row says now (a newer time, a bad SHA, a stale run).
-        if (parsed && (attemptsOf.get(parsed.id) ?? []).includes(parsed.attempt)) continue;
-        if (obs.kind === "refused") {
-          // The same refusal (same reason, same run time) is reported once.
-          const as = `${obs.reason}:${obs.updatedAtMs ?? ""}`;
-          if (record.refused[obs.semanticKey]?.as === as) continue;
-          if (!baseline) await api.refuse(obs.reason, { dedupKey: obs.semanticKey });
-          record.refused[obs.semanticKey] = { as, at: obs.updatedAtMs ?? observedAt };
-          continue;
-        }
-        const passedOver = baseline || (record.legacyBefore !== undefined && obs.updatedAtMs < record.legacyBefore);
-        if (!passedOver) {
-          await api.emit(WORKFLOW_RUN_COMPLETED, obs.fields, { dedupKey: obs.semanticKey, occurredAt: obs.updatedAtMs });
-        }
-        if (parsed) await remember(parsed.id, [parsed.attempt]);
-        delete record.refused[obs.semanticKey];
+      // Delivered: nothing, whatever the row says now (a newer time, a bad SHA, a stale run).
+      if (parsed && (attemptsOf.get(parsed.id) ?? []).includes(parsed.attempt)) continue;
+      if (obs.kind === "refused") {
+        // The same refusal (same reason, same run time) is reported once.
+        const as = `${obs.reason}:${obs.updatedAtMs ?? ""}`;
+        if (record.refused[obs.semanticKey]?.as === as) continue;
+        if (!baseline) await api.refuse(obs.reason, { dedupKey: obs.semanticKey });
+        record.refused[obs.semanticKey] = { as, at: obs.updatedAtMs ?? observedAt };
+        continue;
       }
-    } catch (error) {
-      failure = { error };
+      delete record.refused[obs.semanticKey];
+      if (baseline || (leaveBelow !== undefined && obs.updatedAtMs < leaveBelow)) {
+        if (parsed) silent.push({ id: parsed.id, attempt: parsed.attempt, at: obs.updatedAtMs });
+        continue;
+      }
+      await api.emit(WORKFLOW_RUN_COMPLETED, obs.fields, { dedupKey: obs.semanticKey, occurredAt: obs.updatedAtMs });
+      if (parsed) await remember(parsed.id, [parsed.attempt]);
+      newest = Math.max(newest, obs.updatedAtMs);
     }
-    if (failure === undefined) {
-      // The cursor is written when none is stored yet, or when an accepted run moved it past
-      // the stored cursor and the bound. A cursor that is only the moving bound is not written.
-      const stepped = step.cursor.cursorMs as number;
-      if (record.cursor?.cursorMs === undefined || stepped > Math.max(record.cursor.cursorMs, bound)) record.cursor = step.cursor;
-      // A refusal is kept only while its key is on a listing of this look. No time is involved.
-      const onPage = new Set(listings.flatMap((l) => (l.kind === "runs" ? l.runs.map(runRowKey) : [])));
-      for (const key of Object.keys(record.refused)) if (!onPage.has(key)) delete record.refused[key];
+    // Every emit succeeded: what was only taken as delivered is recorded now, then the `poll` record.
+    // A look that fails earlier writes no `poll` record at all, so its refusals and an upgrade start over.
+    for (const { id, attempt, at } of silent) {
+      await remember(id, [attempt]);
+      newest = Math.max(newest, at);
     }
-    if (first || JSON.stringify(record) !== written) await api.state.set("poll", record);
-    if (failure !== undefined) throw failure.error;
+    // The cursor is written when none is stored, or when an attempt newly recorded in this look is newer
+    // than the stored cursor and the bound. A cursor that is only the moving bound, and a known attempt
+    // that comes back with a newer time, are not written.
+    if (record.cursor?.cursorMs === undefined || newest > Math.max(record.cursor.cursorMs, bound)) record.cursor = step.cursor;
+    // A refusal is kept only while its key is on a listing of this look. No time is involved.
+    const onPage = new Set(listings.flatMap((l) => (l.kind === "runs" ? l.runs.map(runRowKey) : [])));
+    for (const key of Object.keys(record.refused)) if (!onPage.has(key)) delete record.refused[key];
+    if (first || upgrading || JSON.stringify(record) !== written) await api.state.set("poll", record);
     api.status(step.outcome === "partial" ? "the last look may have missed runs beyond the page" : "");
   };
 }
