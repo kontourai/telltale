@@ -166,19 +166,39 @@ test("an id counts only as the object's own data: not inherited, not a getter, a
   assert.deepEqual([stale.kind, stale.reason], ["refused", "stale_event"]);
 });
 
+test("where a run came from is proved from own data only, and proving it never changes which rows are admitted", () => {
+  const at = (run, ...configured) => normalizeGitHubWorkflowRun(run, { repository: configured.length ? configured[0] : REPO, receivedAt: T0 });
+  const said = (n) => [n.kind, n.fields?.["run.cross_repository"], n.fields ? "run.head_branch" in n.fields : undefined];
+  // An inherited or computed name that matches, with an own id that matches: admitted as in 0.1.1, but no proof.
+  assert.deepEqual(said(at(workflowRun({ headRepository: Object.assign(Object.create({ full_name: REPO }), { id: REPO_ID }) }))), ["event", "true", false]);
+  assert.deepEqual(said(at(workflowRun({ headRepository: Object.defineProperty({ id: REPO_ID }, "full_name", { get: () => REPO, enumerable: true }) }))), ["event", "true", false]);
+  // A proxy is no proof, whatever its target holds; on the head repository, the polled repository, or the run.
+  assert.deepEqual(said(at(workflowRun({ headRepository: new Proxy({ full_name: REPO, id: REPO_ID }, {}) }))), ["event", "true", false]);
+  const proxiedPolled = workflowRun();
+  proxiedPolled.repository = new Proxy(proxiedPolled.repository, {});
+  assert.deepEqual(said(at(proxiedPolled)), ["event", "true", false]);
+  assert.deepEqual(said(at(new Proxy(workflowRun(), {}))), ["event", "true", false]);
+  // A proxy that revokes itself while its name is read: an event, as in 0.1.1, never a throw.
+  const revocable = Proxy.revocable({ full_name: REPO, id: REPO_ID }, { get: (target, key) => (key === "full_name" ? (revocable.revoke(), target.full_name) : target[key]) });
+  assert.deepEqual(said(at(workflowRun({ headRepository: revocable.proxy }))), ["event", "true", false]);
+  // The polled repository behind a getter that answers differently each time: admitted by 0.1.1's two reads, proved by neither.
+  const twice = workflowRun();
+  const own = twice.repository;
+  let looks = 0;
+  Object.defineProperty(twice, "repository", { get: () => (looks++ === 0 ? own : {}), enumerable: true });
+  assert.deepEqual([at(twice).kind, at(twice).reason], ["refused", "malformed_request"], "as 0.1.1: the second read has no name");
+  // A configured repository that is not text is another repository, never a throw.
+  for (const configured of [null, undefined, 7]) assert.deepEqual([at(workflowRun(), configured).kind, at(workflowRun(), configured).reason], ["refused", "wrong_repository"]);
+  // Plain data still proves it.
+  assert.deepEqual(said(at(workflowRun())), ["event", "false", true]);
+});
+
 test("the head repository's name is read once: what was admitted is what is emitted and what is compared", () => {
   let reads = 0;
   const shifting = Object.defineProperty({ id: REPO_ID }, "full_name", { get: () => (reads++ === 0 ? "other-owner/other-repo" : REPO), enumerable: true });
   const n = normalizeGitHubWorkflowRun(workflowRun({ headRepository: shifting }), { repository: REPO, receivedAt: T0 });
   assert.equal(reads, 1);
   assert.deepEqual([n.kind, n.fields["run.head_repository"], n.fields["run.cross_repository"], "run.head_branch" in n.fields], ["event", "other-owner/other-repo", "true", false]);
-  // The polled repository is read once too: its name and its id come from the same object.
-  const run = workflowRun();
-  let looks = 0;
-  const own = run.repository;
-  Object.defineProperty(run, "repository", { get: () => (looks++ === 0 ? own : { full_name: REPO, id: FORK_ID }), enumerable: true });
-  const once = normalizeGitHubWorkflowRun(run, { repository: REPO, receivedAt: T0 });
-  assert.deepEqual([looks, once.kind, once.fields["run.cross_repository"]], [1, "event", "false"]);
 });
 
 test("the configured repository is compared without regard to ASCII case only, and the event carries GitHub's spelling", () => {

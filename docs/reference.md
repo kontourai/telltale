@@ -177,7 +177,8 @@ For workflow runs:
   two parts start and end with a letter or digit. A `head_repository` that is
   not `null` and has no bounded-text `full_name` is refused as
   `malformed_request`, as before.
-- **The head repository** is said three ways, none of them a fork's text:
+- **The head repository** is said three ways. Match on the first two; the
+  third is a name the fork's owner chose:
   `run.head_repository_id`, its numeric id as a decimal string, absent unless
   it is a positive safe integer; `run.cross_repository`, `"false"` only when
   that id and the polled repository's own (`repository.id` of the run) are both
@@ -185,9 +186,10 @@ For workflow runs:
   this repository's name without regard to case, and `"true"` in every other
   case (a deleted fork, another name, and a missing id on either side: a run
   from the repository itself whose payload lacks an id is reported as
-  `"true"` and carries no branch). An id counts only as the object's own
-  data, never a getter or an inherited member, and the name compared is the
-  one the row was admitted with; and `run.head_repository`, the name, only when it is an `owner/repo`:
+  `"true"` and carries no branch). This is proved from own data only: the run's
+  two repository objects and each one's name and id must be plain own
+  members, as they are in parsed JSON; a getter, an inherited member or a
+  proxy is no proof and gives `"true"`; and `run.head_repository`, the name, only when it is an `owner/repo`:
   an owner of letters, digits, `_` and `-` (at most 39), a repository of
   letters, digits, `.`, `_` and `-` (at most 100, not `.` or `..`). A name that
   fails is left out, never rewritten, and the run is still reported.

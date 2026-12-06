@@ -108,15 +108,16 @@ function headRepositoryName(value: unknown): string | undefined {
 }
 
 /**
- * A repository object's numeric id, read only as its own data property: never
- * through a getter, a prototype, or a proxy that throws. Anything else is no
- * id, so it can never stand as proof that two repositories are the same.
+ * A member of an object as proof of where a run came from: its value only
+ * when the object is not a proxy and the member is its own data property. A
+ * getter, an inherited member, a proxy, or anything that throws is no proof.
+ * Parsed JSON, which is what GitHub answers with, is always own data.
  */
-function ownDecimalId(object: unknown): string | undefined {
-  if (!isRecord(object)) return undefined;
+function ownData(object: unknown, key: string): unknown {
   try {
-    const descriptor = Object.getOwnPropertyDescriptor(object, "id");
-    return descriptor !== undefined && "value" in descriptor ? decimalId(descriptor.value) : undefined;
+    if (typeof object !== "object" || object === null || types.isProxy(object)) return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined;
   } catch {
     return undefined;
   }
@@ -131,7 +132,8 @@ const asciiLower = (value: string) => value.replace(/[A-Z]/g, (letter) => letter
  * that letter. Text outside the `owner/repo` grammar that both sides agree on
  * is still accepted, as in 0.1.1.
  */
-const sameRunRepository = (canonical: string, configured: string) => canonical === configured || asciiLower(canonical) === asciiLower(configured);
+const sameRunRepository = (canonical: string, configured: string) =>
+  canonical === configured || (typeof configured === "string" && asciiLower(canonical) === asciiLower(configured));
 
 /**
  * One REST `workflow_run` to allow-listed fields, or a refusal. Refusals:
@@ -145,8 +147,8 @@ const sameRunRepository = (canonical: string, configured: string) => canonical =
  * Of the head repository the event says what is not text a fork's owner
  * writes: `run.head_repository_id`, its numeric id when it is a positive safe
  * integer; `run.cross_repository`, `"false"` only when that id is the polled
- * repository's own (each read as the object's own data, never a getter or an
- * inherited member) and the head repository's name is this repository's; `run.head_repository`, its name, only when it is a valid
+ * repository's own and the head repository's name is this repository's, each
+ * proved from own data (never a getter, an inherited member or a proxy); `run.head_repository`, its name, only when it is a valid
  * `owner/repo`; and `run.head_branch` only when `run.cross_repository` is
  * `"false"`. Which rows are admitted is not changed by any of this.
  */
@@ -167,9 +169,7 @@ export function normalizeGitHubWorkflowRun(
   });
   if (!value || !id || !attempt || updatedAtMs === undefined) return refuse("malformed_request");
   if (value.status !== "completed") return refuse("malformed_request");
-  // Read once: the name checked here and the id read below belong to the same object.
-  const repositoryValue = value.repository;
-  const repository = boundedText(isRecord(repositoryValue) ? repositoryValue.full_name : undefined);
+  const repository = boundedText(isRecord(value.repository) ? value.repository.full_name : undefined);
   if (!repository) return refuse("malformed_request");
   if (!sameRunRepository(repository, context.repository)) return refuse("wrong_repository");
   const conclusion = boundedText(value.conclusion);
@@ -185,7 +185,6 @@ export function normalizeGitHubWorkflowRun(
   if (value.head_branch !== null && headBranch === undefined) return refuse("malformed_request");
   // Which rows are admitted is 0.1.1's: a deleted fork carries null, anything else must be an
   // object with bounded text for a name. What the event says of the head repository is not.
-  // The name is read once: the text admitted is the text emitted and the text compared.
   const headRepositoryValue = value.head_repository;
   const headFullName =
     headRepositoryValue === null ? undefined : boundedText(isRecord(headRepositoryValue) ? headRepositoryValue.full_name : undefined);
@@ -195,14 +194,24 @@ export function normalizeGitHubWorkflowRun(
   const maxAge = context.maxEventAgeMs ?? DEFAULT_MAX_EVENT_AGE_MS;
   if (updatedAtMs < context.receivedAt - maxAge) return refuse("stale_event");
   if (updatedAtMs > context.receivedAt) return refuse("malformed_request");
-  // Every 0.1.1 check is done: the row is admitted. Only now are the ids read, so nothing about
-  // them can change which rows are admitted or how a refused row is refused.
-  const headRepositoryId = ownDecimalId(headRepositoryValue);
-  const repositoryId = ownDecimalId(repositoryValue);
-  // From the repository itself only when the head repository names this repository and the ids are
-  // both known and equal. Every other case, a deleted fork included, is another repository.
+  // Every 0.1.1 check is done, read exactly as 0.1.1 reads: the row is admitted. What follows
+  // cannot change that. Where the run came from is proved from own data only: the run's two
+  // repository objects, and each one's name and id.
+  const polled = ownData(value, "repository");
+  const head = ownData(value, "head_repository");
+  const headRepositoryId = decimalId(ownData(head, "id"));
+  const repositoryId = decimalId(ownData(polled, "id"));
+  const headName = ownData(head, "full_name");
+  // From the repository itself only when the names admitted above are those objects' own, the head
+  // repository's name is this repository's, and the ids are both known and equal. Every other
+  // case, a deleted fork included, is another repository.
   const crossRepository =
-    headFullName !== undefined && sameRunRepository(headFullName, repository) && headRepositoryId !== undefined && headRepositoryId === repositoryId
+    ownData(polled, "full_name") === repository &&
+    typeof headName === "string" &&
+    headName === headFullName &&
+    sameRunRepository(headName, repository) &&
+    headRepositoryId !== undefined &&
+    headRepositoryId === repositoryId
       ? "false"
       : "true";
   const fields: Record<string, string> = {
