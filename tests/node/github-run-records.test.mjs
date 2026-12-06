@@ -374,7 +374,8 @@ for (const version of Object.keys(LEGACY.stores)) {
     assert.equal(Object.keys(LEGACY.stores[version])[0], `${(await prefixFor({}))}poll`, "the fixture's state keys are the ones this source uses");
     const state = await legacyStore(version);
     const N = row(3, T0 + 20 * MINUTE);
-    const source = liveSource({ state, start: upgradedAt, listed: () => page(N) });
+    const listed = page(N);
+    const source = liveSource({ state, start: upgradedAt, listed: () => listed });
     const { events, refusals } = await begin(source);
     assert.deepEqual([keysOf(events), refusals.length], [[keyOf(3)], 0]);
     assert.deepEqual(source.runRecords(), { 1: [1], 2: [1], 3: [1] }, "run 1 was passed over, run 2 carried over, run 3 delivered");
@@ -387,6 +388,12 @@ for (const version of Object.keys(LEGACY.stores)) {
     await source.clock.advance(5 * MINUTE);
     await source.clock.advance(5 * MINUTE);
     assert.deepEqual([keysOf(events), writes], [[keyOf(3)], 0], "the next looks do nothing special");
+    // legacyBefore stays in the record for good: a run the old version forgot that only now shows on the page is still passed over.
+    listed.push(row(77, T0 + 3 * MINUTE), row(4, T0 + 30 * MINUTE));
+    await source.clock.advance(15 * MINUTE);
+    assert.deepEqual(keysOf(events), [keyOf(3), keyOf(4)], "the run at +3m is older than legacyBefore: not emitted; the run at +30m is");
+    assert.equal(source.poll().legacyBefore, T0 + 14 * MINUTE - CURSOR_OVERLAP_MS, "and the record was rewritten with it");
+    assert.deepEqual(source.runRecords()[77], [1]);
   });
 }
 
@@ -576,6 +583,10 @@ test("a delivered run's record is never deleted or rewritten except to add an at
   await source.clock.advance(5 * MINUTE);
   listed = [row(1, T0 + 9 * MINUTE), row(1, T0 + 8 * MINUTE, { attempt: 2 })];
   for (let i = 0; i < 40; i++) await source.clock.advance(HOUR);
+  // The run leaves the page for good, long past the freshness window.
+  listed = [row(2, T0 + 40 * HOUR)];
+  for (let i = 0; i < 40; i++) await source.clock.advance(HOUR);
   assert.equal(deleted, 0);
-  assert.deepEqual(writes.filter(([key]) => key.startsWith("run:")), [["run:1", "[1]"], ["run:1", "[1,2]"]]);
+  assert.deepEqual(writes.filter(([key]) => key.startsWith("run:")), [["run:1", "[1]"], ["run:1", "[1,2]"], ["run:2", "[1]"]]);
+  assert.deepEqual(source.runRecords(), { 1: [1, 2], 2: [1] }, "run 1's record is still there");
 });
