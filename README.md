@@ -3,7 +3,7 @@
 [![CI](https://github.com/kontourai/telltale/actions/workflows/ci.yml/badge.svg)](https://github.com/kontourai/telltale/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Status: 0.1.0 <!-- x-release-please-version -->
+Status: 0.1.1 <!-- x-release-please-version -->
 (published to npm as `@kontourai/telltale`). The webhook, GitHub poll and
 folder sources are implemented and tested; the contract may still change
 before 1.0.
