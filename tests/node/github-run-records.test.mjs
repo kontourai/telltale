@@ -590,3 +590,83 @@ test("a delivered run's record is never deleted or rewritten except to add an at
   assert.deepEqual(writes.filter(([key]) => key.startsWith("run:")), [["run:1", "[1]"], ["run:1", "[1,2]"], ["run:2", "[1]"]]);
   assert.deepEqual(source.runRecords(), { 1: [1, 2], 2: [1] }, "run 1's record is still there");
 });
+
+// ---- a cursor that is only the moving bound is not written -------------------------------------------
+
+test("a quiet look writes nothing at all, on an empty page and on a page of known runs", async () => {
+  for (const known of [[], [row(1, T0 - 2 * MINUTE), row(2, T0 - MINUTE)]]) {
+    const source = liveSource({ listed: () => known });
+    const { events } = await begin(source);
+    const writes = [];
+    const set = source.state.set.bind(source.state);
+    source.state.set = (key, value) => (writes.push(key), set(key, value));
+    for (let look = 0; look < 12; look++) await source.clock.advance(5 * MINUTE);
+    assert.deepEqual(writes, [], `${known.length} runs: no poll write, no run write`);
+    assert.equal(events.length, 0);
+    assert.equal(source.host.status("ci").state, "running");
+  }
+});
+
+test("the effective cursor, after a restart too, is what it would be had it been stored at every look", async () => {
+  const options = { maxEventAgeHours: 1 };
+  const PER_PAGE = 20;
+  // Looks every 5 minutes: quiet, a run, quiet, a stale row turning up, a burst that fills the page, quiet again.
+  const pages = new Map();
+  const burst = Array.from({ length: PER_PAGE }, (_, i) => row(500 + i, T0 + 30 * MINUTE + i * 5_000));
+  pages.set(2, [row(1, T0 + 8 * MINUTE)]);
+  pages.set(3, [row(1, T0 + 8 * MINUTE)]);
+  pages.set(5, [row(1, T0 + 8 * MINUTE), row(9, T0 - 3 * HOUR)]);
+  pages.set(8, burst);
+  let at = 0;
+  let current = [];
+  const listed = () => {
+    current = pages.get(at) ?? current;
+    return current;
+  };
+  let source = liveSource({ listed, options });
+  let seen = await begin(source);
+  let modelCursor;
+  let refusalsSeen = 0;
+  const bound = () => source.clock.now() - HOUR;
+  const look = async (restart) => {
+    const observedAt = source.clock.now();
+    // The model stores the step's cursor at every look.
+    const listing = await listGitHubWorkflowRuns({ repository: REPO, fetch: async () => respond(current) });
+    const step = githubPollStep({ listings: [listing], cursor: modelCursor, repository: REPO, observedAt, maxEventAgeMs: HOUR });
+    modelCursor = step.cursor;
+    const stored = source.poll().cursor?.cursorMs;
+    assert.equal(Math.max(stored ?? Number.NEGATIVE_INFINITY, bound()), modelCursor.cursorMs, `look ${at}${restart ? " after a restart" : ""}: the effective cursor`);
+    assert.equal(source.host.status("ci").note === "", step.outcome === "ok", `look ${at}: partial exactly when the model's look is`);
+    return step;
+  };
+  const refusedRows = [];
+  await look(false);
+  for (at = 1; at <= 14; at++) {
+    if (at === 6 || at === 11) {
+      // A restart: a new host on the same store.
+      await source.host.close();
+      source = liveSource({ state: source.state, start: source.clock.now(), listed, options });
+      seen = await begin(source);
+    } else await source.clock.advance(5 * MINUTE);
+    const step = await look(at === 6 || at === 11);
+    for (const obs of step.observations) if (obs.kind === "refused") refusedRows.push(obs.semanticKey);
+  }
+  refusalsSeen += seen.refusals.length;
+  assert.deepEqual(refusedRows, [], "the model leaves the stale row out: the source did too, and reported nothing");
+  assert.equal(refusalsSeen, 0);
+  assert.ok(source.host.status("ci").state === "running");
+});
+
+test("the step gets the newer of the stored cursor and the freshness bound at every look, as in 0.1.1: a stale row below the bound is left out, not refused", async () => {
+  const options = { maxEventAgeHours: 1 };
+  let listed = [];
+  const source = liveSource({ listed: () => listed, options });
+  const { refusals } = await begin(source);
+  assert.equal(source.poll().cursor.cursorMs, T0 - HOUR, "stored once, as the bound of the first look");
+  // At the first look after, the bound is at -55m. A row at -68m is not older than the stored cursor (-60m)
+  // less the overlap, but it is older than the bound less the overlap: left out, and so not refused.
+  listed = [row(9, T0 - 68 * MINUTE)];
+  for (let look = 0; look < 6; look++) await source.clock.advance(5 * MINUTE);
+  assert.deepEqual(refusals, []);
+  assert.equal(source.poll().cursor.cursorMs, T0 - HOUR, "and the stored cursor was not rewritten to the moving bound");
+});

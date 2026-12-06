@@ -216,7 +216,8 @@ For workflow runs:
   less the overlap. After every look that did not fail, `partial` or not, the
   cursor is the newest of the previous cursor, the newest accepted run and
   `observedAt − maxEventAgeMs`: a number, never lower, and a refused run never
-  moves it. A look is `partial` when some page is full and its oldest run is
+  moves it. (The source stores it only when none is stored or an accepted run
+  moved it, and gives the step the newer of that and the bound at every look.) A look is `partial` when some page is full and its oldest run is
   newer than both the previous cursor and the freshness bound: fresh runs not
   yet seen may lie beyond the page. That describes this look only. **A
   consumer that calls the step itself** must dedupe on the semantic key for as
@@ -235,7 +236,10 @@ For workflow runs:
   handled once: when two listings hold the run, or one run with two times,
   the valid copy with the newest `updated_at` is the one.
 - **The `poll` record** is `{ v: 3, cursor, refused, legacyBefore? }`. `cursor`
-  is the step's, stored after every look that did not fail. `refused` holds the
+  is the step's: written when none is stored yet or when an accepted run moved
+  it, and not rewritten for the sake of the freshness bound, which moves with
+  the clock and is applied at every look (the step gets the newer of the stored
+  cursor and the bound, as in 0.1.1). `refused` holds the
   refusals already reported (same reason and run time: once), each kept only
   while its key is on a listing of this look; one on no listing is dropped, a
   look that fails drops nothing, and no time is involved. The memory the
@@ -272,8 +276,10 @@ For workflow runs:
   run be delivered again while it is fresh and on the page.
 - **For a host:** expect one `run:<id>` key per run delivered, a few bytes each
   (the attempts), under the source's state prefix, plus one `poll` key. The
-  `poll` record is rewritten whenever the cursor moves, which on a repository
-  with no new runs is every look: the cursor then follows the freshness bound.
+  `poll` record is written when the cursor is first stored, when an accepted
+  run moves it, when a refusal is reported or dropped, and on upgrade. A look
+  that delivers nothing and changes no refusal writes nothing at all, as in
+  0.1.1, on an empty page as well as on a page of known runs.
 - The note after a `partial` look is "the last look may have missed runs beyond
   the page"; the next complete look clears it.
 

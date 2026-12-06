@@ -271,21 +271,17 @@ function countWrites(state) {
   return writes;
 }
 
-test("an unchanged poll writes no run record, and the poll record only when its cursor moved", async () => {
+test("an unchanged poll writes no state, with runs in the listing or with none", async () => {
   for (const runs of [[workflowRun()], []]) {
     const ctx = pollSetup({ runs: () => runs });
-    const keys = [];
-    const set = ctx.state.set.bind(ctx.state);
-    ctx.state.set = (key, value) => (keys.push(key.replace(/^ci:[0-9a-f]+:/, "")), set(key, value));
+    const writes = countWrites(ctx.state);
     await collect(ctx.host, "ci");
     await ctx.clock.advance(0);
-    const starting = keys.length;
-    assert.deepEqual(keys, runs.length ? ["run:37423043587", "poll"] : ["poll"], "the starting point is written");
+    // The starting point: the poll record, and a record for each run it took.
+    assert.equal(writes.count, runs.length + 1, "the starting point is written");
     await ctx.clock.advance(5 * 60_000);
     await ctx.clock.advance(5 * 60_000);
-    // A listing that holds the run the cursor already stands on changes nothing. With no runs the cursor is
-    // the freshness bound, which moves with the clock, so the poll record is written at every look.
-    assert.deepEqual(keys.slice(starting), runs.length ? [] : ["poll", "poll"], `quiet looks (${runs.length} runs)`);
+    assert.equal(writes.count, runs.length + 1, `an unchanged look wrote state (${runs.length} runs)`);
     assert.equal(ctx.host.status("ci").state, "running");
   }
 });

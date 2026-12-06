@@ -342,7 +342,10 @@ overlap re-reads it, and a failed listing is a failed look (backoff, status).
 A refusal is remembered apart from delivered runs, by reason and run time: it
 is reported once, and it never stops a later valid observation of the same
 run (a future-dated run is delivered once time catches up). The freshness
-floor is applied at each look rather than stored.
+floor is applied at each look rather than stored: the step gets the newer of the stored cursor and the bound, so a cursor that is only the moving bound is
+not written, and a look that delivers nothing and changes no refusal writes
+nothing, as in 0.1.1. The cursor is written when none is stored yet or when an
+accepted run moved it.
 
 **Nothing is forgotten.** Three earlier designs forgot delivered keys by time,
 or by page and time, and each had a sequence of clocks, pages or restarts that

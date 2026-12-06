@@ -1468,7 +1468,11 @@ export interface GitHubPollBindings {
  */
 interface PollRecord {
   v: 3;
-  /** The step's cursor, stored after every look that did not fail. */
+  /**
+   * The step's cursor, written when none is stored yet or when an accepted run moved it. At every
+   * look the step gets the newer of this and the freshness bound, so a cursor that is only the
+   * moving bound is not stored.
+   */
   cursor?: GitHubPollCursor;
   /**
    * Refusals already reported, by key: what was refused (reason and run time)
@@ -1655,7 +1659,18 @@ function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, file
     }
     const observedAt = api.clock.now();
     const stored = checkedPoll(await api.state.get("poll"));
-    const step = githubPollStep({ listings, cursor: stored === undefined ? undefined : "legacy" in stored ? stored.legacy.cursor : stored.current.cursor, repository: o.repository, observedAt, maxEventAgeMs });
+    // The freshness bound moves with the clock, so it is applied at every look and not stored: the step
+    // gets the newer of the stored cursor and the bound, which is the cursor it would have been given
+    // had the bound been stored at every look, and a look that finds nothing new writes nothing.
+    const bound = observedAt - maxEventAgeMs;
+    const held = stored === undefined ? undefined : "legacy" in stored ? stored.legacy.cursor?.cursorMs : stored.current.cursor?.cursorMs;
+    const step = githubPollStep({
+      listings,
+      cursor: held === undefined ? undefined : { cursorMs: Math.max(held, bound) },
+      repository: o.repository,
+      observedAt,
+      maxEventAgeMs,
+    });
     // A look that fails changes nothing and forgets nothing.
     if (step.outcome === "unauthorized" || step.outcome === "unavailable") {
       throw new SourceError(step.outcome === "unauthorized" ? "GitHub did not accept the credential" : "GitHub was unavailable");
@@ -1734,9 +1749,11 @@ function runsLook(api: SourceApi<GitHubPollBindings>, o: GitHubPollOptions, file
       failure = { error };
     }
     if (failure === undefined) {
-      // The cursor is the step's, after every look that did not fail; a refusal is kept
-      // only while its key is on a listing of this look. No time is involved.
-      record.cursor = step.cursor;
+      // The cursor is written when none is stored yet, or when an accepted run moved it past
+      // the stored cursor and the bound. A cursor that is only the moving bound is not written.
+      const stepped = step.cursor.cursorMs as number;
+      if (record.cursor?.cursorMs === undefined || stepped > Math.max(record.cursor.cursorMs, bound)) record.cursor = step.cursor;
+      // A refusal is kept only while its key is on a listing of this look. No time is involved.
       const onPage = new Set(listings.flatMap((l) => (l.kind === "runs" ? l.runs.map(runRowKey) : [])));
       for (const key of Object.keys(record.refused)) if (!onPage.has(key)) delete record.refused[key];
     }
