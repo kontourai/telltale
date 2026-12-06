@@ -41,6 +41,8 @@ export const GITHUB_WORKFLOW_RUN_FIELDS = [
   "run.conclusion",
   "run.head_branch",
   "run.head_repository",
+  "run.head_repository_id",
+  "run.cross_repository",
   "run.head_sha",
   "run.html_url",
 ] as const;
@@ -93,13 +95,62 @@ const parseTimestamp = (value: unknown): number | undefined => {
 /** Source-independent identity: a run seen by poll or by push is one key. */
 export const workflowRunSemanticKey = (id: string, attempt: string) => `workflow_run:${id}:${attempt}:completed`;
 
+const HEAD_REPOSITORY_OWNER = /^[A-Za-z0-9_-]{1,39}$/;
+
+/**
+ * A run's head repository name as an event may carry it: `owner/repo`, the
+ * owner of letters, digits, `_` and `-` (at most 39; a managed-user account
+ * carries an underscore), the repository as in {@link repositoryName}.
+ */
+function headRepositoryName(value: unknown): string | undefined {
+  const name = repositoryName(value);
+  return name !== undefined && HEAD_REPOSITORY_OWNER.test(name.split("/")[0] as string) ? name : undefined;
+}
+
+/**
+ * A member of an object as proof of where a run came from: its value only
+ * when the object is not a proxy and the member is its own data property. A
+ * getter, an inherited member, a proxy, or anything that throws is no proof.
+ * Parsed JSON, which is what GitHub answers with, is always own data.
+ */
+function ownData(object: unknown, key: string): unknown {
+  try {
+    if (typeof object !== "object" || object === null || types.isProxy(object)) return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    return descriptor !== undefined && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const asciiLower = (value: string) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+
+/**
+ * The run's repository against the configured one: the same text, or the same
+ * without regard to ASCII case (GitHub answers with its own spelling). Only
+ * ASCII letters are folded: a character that merely lower-cases to one is not
+ * that letter. Text outside the `owner/repo` grammar that both sides agree on
+ * is still accepted, as in 0.1.1.
+ */
+const sameRunRepository = (canonical: string, configured: string) =>
+  canonical === configured || (typeof configured === "string" && asciiLower(canonical) === asciiLower(configured));
+
 /**
  * One REST `workflow_run` to allow-listed fields, or a refusal. Refusals:
  * `malformed_request` for a missing or invalid id, attempt, status,
  * conclusion, path, event, SHA, URL, branch or timestamp, or a timestamp in
  * the future; `wrong_repository` when `repository.full_name` is not
- * `repository`; `stale_event` when `updated_at` is older than `maxEventAgeMs`.
- * Numbers are carried as canonical decimal strings.
+ * `repository` (compared without regard to ASCII case; the event carries
+ * GitHub's spelling); `stale_event` when `updated_at` is older than
+ * `maxEventAgeMs`. Numbers are carried as canonical decimal strings.
+ *
+ * Of the head repository the event says what is not text a fork's owner
+ * writes: `run.head_repository_id`, its numeric id when it is a positive safe
+ * integer; `run.cross_repository`, `"false"` only when that id is the polled
+ * repository's own and the head repository's name is this repository's, each
+ * proved from own data (never a getter, an inherited member or a proxy); `run.head_repository`, its name, only when it is a valid
+ * `owner/repo`; and `run.head_branch` only when `run.cross_repository` is
+ * `"false"`. Which rows are admitted is not changed by any of this.
  */
 export function normalizeGitHubWorkflowRun(
   run: unknown,
@@ -118,9 +169,12 @@ export function normalizeGitHubWorkflowRun(
   });
   if (!value || !id || !attempt || updatedAtMs === undefined) return refuse("malformed_request");
   if (value.status !== "completed") return refuse("malformed_request");
-  const repository = boundedText(isRecord(value.repository) ? value.repository.full_name : undefined);
+  // Read as 0.1.1 reads it. The object the name came from is kept: it is the one proof is asked of.
+  let polled: unknown;
+  // biome-ignore lint/suspicious/noAssignInExpressions: the second read is the one whose name is used.
+  const repository = boundedText(isRecord(value.repository) ? (polled = value.repository).full_name : undefined);
   if (!repository) return refuse("malformed_request");
-  if (repository !== context.repository) return refuse("wrong_repository");
+  if (!sameRunRepository(repository, context.repository)) return refuse("wrong_repository");
   const conclusion = boundedText(value.conclusion);
   const event = boundedText(value.event);
   const workflowPath = boundedText(value.path);
@@ -132,13 +186,44 @@ export function normalizeGitHubWorkflowRun(
   // A branch-less run or a deleted fork carries null: absent is honest.
   const headBranch = value.head_branch === null ? undefined : boundedText(value.head_branch);
   if (value.head_branch !== null && headBranch === undefined) return refuse("malformed_request");
+  // Which rows are admitted is 0.1.1's: a deleted fork carries null, anything else must be an
+  // object with bounded text for a name. What the event says of the head repository is not.
   const headRepositoryValue = value.head_repository;
-  const headRepository =
+  const headFullName =
     headRepositoryValue === null ? undefined : boundedText(isRecord(headRepositoryValue) ? headRepositoryValue.full_name : undefined);
-  if (headRepositoryValue !== null && headRepository === undefined) return refuse("malformed_request");
+  if (headRepositoryValue !== null && headFullName === undefined) return refuse("malformed_request");
+  // A fork's name is text its owner writes: carried only when it is an `owner/repo`, otherwise left out.
+  const headRepository = headFullName === undefined ? undefined : headRepositoryName(headFullName);
   const maxAge = context.maxEventAgeMs ?? DEFAULT_MAX_EVENT_AGE_MS;
   if (updatedAtMs < context.receivedAt - maxAge) return refuse("stale_event");
   if (updatedAtMs > context.receivedAt) return refuse("malformed_request");
+  // Every 0.1.1 check is done, read exactly as 0.1.1 reads: the row is admitted. What follows
+  // cannot change that, and cannot throw. Where the run came from is proved from own data only,
+  // asked of the very objects whose names were admitted above: each one's name and id.
+  let headRepositoryId: string | undefined;
+  let crossRepository: "true" | "false" = "true";
+  try {
+    headRepositoryId = decimalId(ownData(headRepositoryValue, "id"));
+    const repositoryId = decimalId(ownData(polled, "id"));
+    const headName = ownData(headRepositoryValue, "full_name");
+    // From the repository itself only when the names admitted are those objects' own data, the
+    // head repository's name is this repository's, and the ids are both known and equal. Every
+    // other case, a deleted fork included, is another repository.
+    if (
+      !types.isProxy(value) &&
+      ownData(polled, "full_name") === repository &&
+      typeof headName === "string" &&
+      headName === headFullName &&
+      sameRunRepository(headName, repository) &&
+      headRepositoryId !== undefined &&
+      headRepositoryId === repositoryId
+    ) {
+      crossRepository = "false";
+    }
+  } catch {
+    headRepositoryId = undefined;
+    crossRepository = "true";
+  }
   const fields: Record<string, string> = {
     repository,
     "workflow.path": workflowPath,
@@ -149,8 +234,11 @@ export function normalizeGitHubWorkflowRun(
     "run.head_sha": headSha,
     "run.html_url": htmlUrl,
   };
-  if (headBranch !== undefined) fields["run.head_branch"] = headBranch;
+  // A fork's branch name is text its owner writes, and a fork may name its branch `main`.
+  if (headBranch !== undefined && crossRepository === "false") fields["run.head_branch"] = headBranch;
   if (headRepository !== undefined) fields["run.head_repository"] = headRepository;
+  if (headRepositoryId !== undefined) fields["run.head_repository_id"] = headRepositoryId;
+  fields["run.cross_repository"] = crossRepository;
   return { kind: "event", semanticKey, fields, updatedAtMs };
 }
 

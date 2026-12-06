@@ -392,7 +392,13 @@ the item writes them.
   of the head repository, left out when the fork was deleted.
   `pull_request.cross_repository` is `"true"` when that id is not the base
   repository's, and when the head repository is gone. (The workflow-run
-  event still carries `run.head_repository`, a name, as in 0.1.0.)
+  event says the same with `run.head_repository_id` and `run.cross_repository`,
+  which is `"false"` only for equal ids and, when the head repository names
+  itself, this repository's name. Its `run.head_repository` is carried only
+  when it is an `owner/repo` (owner of letters, digits, `_` and `-`, at most
+  39), and `run.head_branch` only when `run.cross_repository` is `"false"`: a
+  fork's owner writes both. Which runs are admitted is as in 0.1.1, apart from
+  the configured repository being compared without regard to ASCII case.)
 - `pull_request.base_ref` is chosen by whoever may create a branch. It is
   carried only when it passes a conservative filter: letters, digits, `.`,
   `_`, `-` and `/`, at most 100 characters, no `..`, no `//`, no `/` or

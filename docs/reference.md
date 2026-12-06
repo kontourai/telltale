@@ -159,17 +159,46 @@ One source reports one kind; add a source per kind.
 
 | `reports` | Event | `dedupKey` | `occurredAt` | Payload |
 | --- | --- | --- | --- | --- |
-| `workflow_runs` | `workflow_run.completed` | `workflow_run:<id>:<attempt>:completed` | the run's `updated_at` | the `GITHUB_WORKFLOW_RUN_FIELDS` present on the run |
+| `workflow_runs` | `workflow_run.completed` | `workflow_run:<id>:<attempt>:completed` | the run's `updated_at` | the `GITHUB_WORKFLOW_RUN_FIELDS` present on the run: `repository`, `workflow.path`, `run.id`, `.run_attempt`, `.event`, `.conclusion`, `.head_sha`, `.html_url`, `.cross_repository`, and when present `.head_repository`, `.head_repository_id` and (only when `.cross_repository` is `"false"`) `.head_branch` |
 | `issues` | `issue.opened` | `issue:<id>:opened` | the issue's `created_at` | `GITHUB_ISSUE_FIELDS`: `repository`, `issue.id`, `issue.number`, `issue.html_url`, `issue.author_association`, `issue.created_at` |
 | `pull_requests` | `pull_request.opened` | `pull_request:<id>:opened` | the pull request's `created_at` | `GITHUB_PULL_REQUEST_FIELDS`: `repository`, `pull_request.id`, `.number`, `.html_url`, `.author_association`, `.created_at`, `.draft`, `.head_sha`, `.cross_repository`, and when present `.base_ref` and `.head_repository_id` |
 
-Every payload value is a string (`draft` and `cross_repository` are `"true"`
-or `"false"`). `<id>` is GitHub's global id, not the number in the
+Every payload value is a string (`draft` and the `cross_repository` of each
+are `"true"` or `"false"`). `<id>` is GitHub's global id, not the number in the
 repository, so a webhook delivery of the same happening has the same key.
 
-Workflow runs are unchanged from 0.1.0: the configured `repository` is
-matched exactly, and the source and `listGitHubWorkflowRuns` accept a name
-whose two parts start and end with a letter or digit.
+For workflow runs:
+
+- **Which runs are accepted is as in 0.1.0 and 0.1.1**, with one exception:
+  the configured `repository` is compared with GitHub's without regard to
+  ASCII case, and the event's `repository` and page URL are GitHub's spelling.
+  Only ASCII letters are folded: a character that merely lower-cases to one is
+  not that letter. The source and `listGitHubWorkflowRuns` accept a name whose
+  two parts start and end with a letter or digit. A `head_repository` that is
+  not `null` and has no bounded-text `full_name` is refused as
+  `malformed_request`, as before.
+- **The head repository** is said three ways. Match on the first two; the
+  third is a name the fork's owner chose:
+  `run.head_repository_id`, its numeric id as a decimal string, absent unless
+  it is a positive safe integer; `run.cross_repository`, `"false"` only when
+  that id and the polled repository's own (`repository.id` of the run) are both
+  positive safe integers and equal, and the head repository's `full_name` is
+  this repository's name without regard to case, and `"true"` in every other
+  case (a deleted fork, another name, and a missing id on either side: a run
+  from the repository itself whose payload lacks an id is reported as
+  `"true"` and carries no branch). This is proved from own data only: each of
+  the run's two repository objects must give its name and id as plain own
+  members, as parsed JSON does; a name or id behind a getter, an inherited
+  member or a proxy is no proof and gives `"true"`; and `run.head_repository`, the name, only when it is an `owner/repo`:
+  an owner of letters, digits, `_` and `-` (at most 39), a repository of
+  letters, digits, `.`, `_` and `-` (at most 100, not `.` or `..`). A name that
+  fails is left out, never rewritten, and the run is still reported.
+- **`run.head_branch`** is present only when `run.cross_repository` is
+  `"false"`: a fork's owner writes its branch name, and a fork may name its
+  branch `main`. A fork's run carried it in 0.1.0 and 0.1.1.
+- **For a consumer:** match on `run.cross_repository` or
+  `run.head_repository_id`, never on a fork's name or branch. `run.head_branch`
+  is there only for runs from the repository itself.
 
 For issues and pull requests:
 
