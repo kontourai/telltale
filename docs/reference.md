@@ -181,10 +181,13 @@ For workflow runs:
   `run.head_repository_id`, its numeric id as a decimal string, absent unless
   it is a positive safe integer; `run.cross_repository`, `"false"` only when
   that id and the polled repository's own (`repository.id` of the run) are both
-  positive safe integers and equal, and, if the head repository gives a
-  `full_name` of its own, it is this repository's name without regard to case,
-  and `"true"` in every other case (a deleted fork, a missing id, another
-  name); and `run.head_repository`, the name, only when it is an `owner/repo`:
+  positive safe integers and equal, and the head repository's `full_name` is
+  this repository's name without regard to case, and `"true"` in every other
+  case (a deleted fork, another name, and a missing id on either side: a run
+  from the repository itself whose payload lacks an id is reported as
+  `"true"` and carries no branch). An id counts only as the object's own
+  data, never a getter or an inherited member, and the name compared is the
+  one the row was admitted with; and `run.head_repository`, the name, only when it is an `owner/repo`:
   an owner of letters, digits, `_` and `-` (at most 39), a repository of
   letters, digits, `.`, `_` and `-` (at most 100, not `.` or `..`). A name that
   fails is left out, never rewritten, and the run is still reported.

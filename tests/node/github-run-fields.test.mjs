@@ -64,7 +64,7 @@ const NOW = Object.fromEntries([
   ["equal ids, a different valid name", {"kind":"event","head_repository":"other-owner/other-repo","head_repository_id":"1001","cross_repository":"true","repository":"example-org/example-repo"}],
   ["equal ids, the same name in another case", {"kind":"event","head_repository":"EXAMPLE-ORG/EXAMPLE-REPO","head_repository_id":"1001","cross_repository":"false","head_branch":"main","repository":"example-org/example-repo"}],
   ["equal ids, full_name present as undefined", {"kind":"refused","reason":"malformed_request"}],
-  ["equal ids, full_name only inherited", {"kind":"event","head_repository":"other-owner/other-repo","head_repository_id":"1001","cross_repository":"false","head_branch":"main","repository":"example-org/example-repo"}],
+  ["equal ids, full_name only inherited", {"kind":"event","head_repository":"other-owner/other-repo","head_repository_id":"1001","cross_repository":"true","repository":"example-org/example-repo"}],
   ["owner with an underscore", {"kind":"event","head_repository":"octo_acme/example-repo","head_repository_id":"2002","cross_repository":"true","repository":"example-org/example-repo"}],
   ["owner of 40 characters", {"kind":"event","head_repository_id":"2002","cross_repository":"true","repository":"example-org/example-repo"}],
   ["configured repository in another case", {"kind":"event","head_repository":"example-org/example-repo","head_repository_id":"1001","cross_repository":"false","head_branch":"main","repository":"example-org/example-repo"}],
@@ -127,7 +127,7 @@ test("run.head_repository_id is a positive safe integer or absent", () => {
   for (const id of [0, -5, 1.5, "7", null, undefined, 2 ** 60, Number.NaN]) assert.ok(!("run.head_repository_id" in withId(id)), String(id));
 });
 
-test("run.cross_repository is false only for equal positive ids and a head name, if given, that is the polled name", () => {
+test("run.cross_repository is false only for equal positive ids and a head name that is the polled name", () => {
   const cross = (headRepository, options = {}) => normalize(workflowRun({ headRepository, ...options })).fields["run.cross_repository"];
   assert.equal(cross({ full_name: REPO, id: REPO_ID }), "false");
   assert.equal(cross({ full_name: REPO.toUpperCase(), id: REPO_ID }), "false", "the same name in another case");
@@ -137,10 +137,48 @@ test("run.cross_repository is false only for equal positive ids and a head name,
   assert.equal(cross({ full_name: REPO }, { repositoryId: null }), "true", "no id on either side");
   assert.equal(cross(null), "true");
   assert.equal(cross({ full_name: REPO, id: 0 }, { repositoryId: 0 }), "true", "zero is no id");
-  // A name that is only inherited is not the head repository naming itself: the own-property check skips it.
+  // The name the row was admitted with is the name compared, wherever the object keeps it.
   const inherited = Object.assign(Object.create({ full_name: "other-owner/other-repo" }), { id: REPO_ID });
-  assert.equal(cross(inherited), "false");
+  assert.equal(cross(inherited), "true", "an inherited name that is another repository's");
   assert.equal(cross(Object.assign(Object.create({}), { full_name: "other-owner/other-repo", id: REPO_ID })), "true", "the same name as an own property");
+});
+
+test("an id counts only as the object's own data: not inherited, not a getter, and reading it never changes which rows are admitted", () => {
+  const fieldsOf = (run, options) => normalizeGitHubWorkflowRun(run, { repository: REPO, receivedAt: T0, ...options });
+  // Inherited on the head repository: no id, so another repository, and no branch.
+  const headInherits = fieldsOf(workflowRun({ headRepository: Object.assign(Object.create({ id: REPO_ID }), { full_name: REPO }) }));
+  assert.equal(headInherits.kind, "event");
+  assert.equal(headInherits.fields["run.cross_repository"], "true");
+  assert.ok(!("run.head_repository_id" in headInherits.fields) && !("run.head_branch" in headInherits.fields));
+  // Inherited on the polled repository.
+  const polledInherits = workflowRun();
+  polledInherits.repository = Object.assign(Object.create({ id: REPO_ID }), { full_name: REPO });
+  const polled = fieldsOf(polledInherits);
+  assert.deepEqual([polled.kind, polled.fields["run.cross_repository"], "run.head_branch" in polled.fields], ["event", "true", false]);
+  // A getter is not data, whether it answers or throws; 0.1.1 never read it, and the row is an event as it was there.
+  const answering = fieldsOf(workflowRun({ headRepository: Object.defineProperty({ full_name: REPO }, "id", { get: () => REPO_ID, enumerable: true }) }));
+  assert.deepEqual([answering.kind, answering.fields["run.cross_repository"], "run.head_repository_id" in answering.fields], ["event", "true", false]);
+  const throwing = () => workflowRun({ headRepository: Object.defineProperty({ full_name: REPO }, "id", { get: () => { throw new Error("read"); }, enumerable: true }) });
+  const thrown = fieldsOf(throwing());
+  assert.deepEqual([thrown.kind, thrown.fields["run.cross_repository"]], ["event", "true"]);
+  // A refused row is refused as before, without the id being read at all.
+  const stale = fieldsOf(throwing(), { receivedAt: T0 + 100 * 3_600_000 });
+  assert.deepEqual([stale.kind, stale.reason], ["refused", "stale_event"]);
+});
+
+test("the head repository's name is read once: what was admitted is what is emitted and what is compared", () => {
+  let reads = 0;
+  const shifting = Object.defineProperty({ id: REPO_ID }, "full_name", { get: () => (reads++ === 0 ? "other-owner/other-repo" : REPO), enumerable: true });
+  const n = normalizeGitHubWorkflowRun(workflowRun({ headRepository: shifting }), { repository: REPO, receivedAt: T0 });
+  assert.equal(reads, 1);
+  assert.deepEqual([n.kind, n.fields["run.head_repository"], n.fields["run.cross_repository"], "run.head_branch" in n.fields], ["event", "other-owner/other-repo", "true", false]);
+  // The polled repository is read once too: its name and its id come from the same object.
+  const run = workflowRun();
+  let looks = 0;
+  const own = run.repository;
+  Object.defineProperty(run, "repository", { get: () => (looks++ === 0 ? own : { full_name: REPO, id: FORK_ID }), enumerable: true });
+  const once = normalizeGitHubWorkflowRun(run, { repository: REPO, receivedAt: T0 });
+  assert.deepEqual([looks, once.kind, once.fields["run.cross_repository"]], [1, "event", "false"]);
 });
 
 test("the configured repository is compared without regard to ASCII case only, and the event carries GitHub's spelling", () => {
