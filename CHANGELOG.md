@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/kontourai/telltale/compare/v0.1.3...v0.1.4) (2026-12-25)
+
+
+### Features
+
+* add first-class github-webhook source type with shared GitHub normalizers ([#15](https://github.com/kontourai/telltale/issues/15)) ([8f823d1](https://github.com/kontourai/telltale/commit/8f823d10641cf2ed0c22ef3afbaf42511feeee49))
+
 ## [0.1.3](https://github.com/kontourai/telltale/compare/v0.1.2...v0.1.3) (2026-12-06)
 
 
