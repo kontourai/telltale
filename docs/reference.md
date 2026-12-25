@@ -11,7 +11,7 @@ Everything below is exported from `@kontourai/telltale` (`src/index.ts`).
 | `clock` | `SystemClock` | Time and timers. Tests use `ManualClock`. |
 | `state` | `InMemoryStateStore` | Source bookkeeping (cursors, last-seen values). |
 | `logger` | silent | `{ info, warn }`; every line is redacted first. |
-| `types` | none | Extra source types by name, beside `webhook`, `github-poll`, `folder`. |
+| `types` | none | Extra source types by name, beside `webhook`, `github-poll`, `github-webhook`, `folder`. |
 | `random` | `Math.random` | Poll jitter source. |
 | `maxHops` | 8 | Reaction depth past which an emit is dropped. |
 
@@ -510,6 +510,56 @@ Constants: `CURSOR_OVERLAP_MS`, `DEFAULT_MAX_EVENT_AGE_MS`,
 `MAX_PINNED_WORKFLOW_FILES`, `WORKFLOW_RUN_COMPLETED`, `ISSUE_OPENED`,
 `PULL_REQUEST_OPENED`, `GITHUB_WORKFLOW_RUN_FIELDS`, `GITHUB_ISSUE_FIELDS`,
 `GITHUB_PULL_REQUEST_FIELDS`.
+
+## github-webhook
+
+First-class GitHub push webhook source (`githubWebhookSourceType`). Verifies
+GitHub `X-Hub-Signature-256` (`sha256=<hex>`) over the raw body bytes in
+constant time, checks `X-GitHub-Event` and `X-GitHub-Delivery` (carried as
+`deliveryId`, never as replay identity), integrates the `webhook-guards`
+collaborators (replay ledger keyed on `(credentialId, "signed-body",
+sha256(body))`, refusal audit, per-credential attempt limiter, global
+unauthenticated flood budget), and shares normalizers with `github-poll` so
+both transports emit identical allow-listed fields and `dedupKey`s.
+
+Options: `secret` (at least 32 characters, or bind `credentials`, not both),
+`repository` (optional `owner/repo` allowlist; deliveries for another
+repository are refused `wrong_repository`), `events` (optional non-empty
+allowlist from `GITHUB_WEBHOOK_EVENTS`: `"workflow_run"`, `"check_suite"`,
+`"pull_request"`, `"issues"`; default all four), `maxEventAgeHours` (default
+72, 1–720), `retentionHours` (default 168, 1–720), `maxBodyBytes` (default
+262144, up to 10485760), `perCredentialPerMinute` (default 60),
+`unauthenticatedPerMinute` (default 300).
+
+Bindings (`GitHubWebhookBindings`, identical to `WebhookBindings`):
+`credentials`, `replay`, `audit`, `budget`.
+
+| `X-GitHub-Event` | Supported `action` | Event `name` | `dedupKey` | `occurredAt` | Payload fields |
+| --- | --- | --- | --- | --- | --- |
+| `workflow_run` | `completed`, `requested`, `in_progress` | `workflow_run.<action>` | `workflow_run:<id>:<attempt>:<action>` | `workflow_run.updated_at` | `GITHUB_WORKFLOW_RUN_FIELDS` (`run.conclusion` omitted when `null` on `requested`/`in_progress`) |
+| `check_suite` | `completed` | `check_suite.completed` | `check_suite:<id>:completed` | `check_suite.updated_at` | `GITHUB_CHECK_SUITE_FIELDS` (`check_suite.head_branch` filtered through conservative branch grammar; `app_id`/`app_slug` when valid) |
+| `pull_request` | `opened`, `synchronize`, `closed`, `reopened`, `ready_for_review` | `pull_request.<action>` | `pull_request:<id>:<action>` | `created_at` (`opened`), `updated_at` (others) | `GITHUB_WEBHOOK_PULL_REQUEST_FIELDS` (`GITHUB_PULL_REQUEST_FIELDS` plus `pull_request.merged` when boolean; required on `closed`) |
+| `issues` | `opened` | `issue.opened` | `issue:<id>:opened` | `issue.created_at` | `GITHUB_ISSUE_FIELDS` |
+
+Refusals: all `WEBHOOK_REFUSAL_REASONS` (transport/guard checks) plus
+post-signature normalization refusals (`malformed_request` 400,
+`unsupported_event` 400, `wrong_repository` 403, `stale_event` 403), which
+are reported to refusal subscribers via `api.refuse()`. Authenticated
+`unsupported_event`, `wrong_repository`, and `stale_event` deliveries do not
+consume replay keys or trip the unauthenticated flood budget.
+
+Functions: `normalizeGitHubWebhookDelivery(eventType, payload, { repository?, events?, receivedAt, maxEventAgeMs? })`,
+`normalizeGitHubCheckSuite(checkSuite, repositoryObject, { repository?, receivedAt, maxEventAgeMs? })`,
+`checkSuiteSemanticKey(id)`, `workflowRunSemanticKey(id, attempt, action?)`,
+`pullRequestSemanticKey(id, action?)`.
+
+Constants: `GITHUB_WEBHOOK_EVENTS`, `GITHUB_WORKFLOW_RUN_ACTIONS`,
+`GITHUB_CHECK_SUITE_ACTIONS`, `GITHUB_PULL_REQUEST_ACTIONS`,
+`GITHUB_ISSUE_ACTIONS`, `GITHUB_CHECK_SUITE_FIELDS`,
+`GITHUB_WEBHOOK_PULL_REQUEST_FIELDS`, `WORKFLOW_RUN_REQUESTED`,
+`WORKFLOW_RUN_IN_PROGRESS`, `CHECK_SUITE_COMPLETED`,
+`PULL_REQUEST_SYNCHRONIZE`, `PULL_REQUEST_CLOSED`, `PULL_REQUEST_REOPENED`,
+`PULL_REQUEST_READY_FOR_REVIEW`.
 
 ## folder
 

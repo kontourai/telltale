@@ -1,6 +1,53 @@
 import { SourceError, type SourceApi, type SourceType } from "../source-type.js";
 import { types } from "node:util";
 import { harmless, isRecord, parseDuration } from "../util.js";
+import {
+  DEFAULT_MAX_EVENT_AGE_MS,
+  GITHUB_ISSUE_FIELDS,
+  GITHUB_PULL_REQUEST_FIELDS,
+  GITHUB_WORKFLOW_RUN_FIELDS,
+  ISSUE_OPENED,
+  PULL_REQUEST_OPENED,
+  WORKFLOW_RUN_COMPLETED,
+  type GitHubCreatedResource,
+  type GitHubItemNormalization,
+  type GitHubItemRefusalReason,
+  type GitHubRunNormalization,
+  type GitHubRunRefusalReason,
+  decimalId,
+  issueSemanticKey,
+  itemNumber,
+  listedAsPullRequest,
+  normalizeCreated,
+  normalizeGitHubIssue,
+  normalizeGitHubPullRequest,
+  normalizeGitHubWorkflowRun,
+  pullRequestSemanticKey,
+  repositoryName,
+  sameRepository,
+  workflowRunSemanticKey,
+} from "./github-normalize.js";
+
+export {
+  DEFAULT_MAX_EVENT_AGE_MS,
+  GITHUB_ISSUE_FIELDS,
+  GITHUB_PULL_REQUEST_FIELDS,
+  GITHUB_WORKFLOW_RUN_FIELDS,
+  ISSUE_OPENED,
+  PULL_REQUEST_OPENED,
+  WORKFLOW_RUN_COMPLETED,
+  type GitHubCreatedResource,
+  type GitHubItemNormalization,
+  type GitHubItemRefusalReason,
+  type GitHubRunNormalization,
+  type GitHubRunRefusalReason,
+  issueSemanticKey,
+  normalizeGitHubIssue,
+  normalizeGitHubPullRequest,
+  normalizeGitHubWorkflowRun,
+  pullRequestSemanticKey,
+  workflowRunSemanticKey,
+};
 
 /**
  * GitHub workflow runs, new issues and new pull requests, polled. Needs no
@@ -27,218 +74,18 @@ import { harmless, isRecord, parseDuration } from "../util.js";
  *   an unchanged look does nothing, a failed look backs off).
  */
 
-export const WORKFLOW_RUN_COMPLETED = "workflow_run.completed";
-export const ISSUE_OPENED = "issue.opened";
-export const PULL_REQUEST_OPENED = "pull_request.opened";
-
-/** Fields a normalized run may carry. Matchers and episode keys can name only these. */
-export const GITHUB_WORKFLOW_RUN_FIELDS = [
-  "repository",
-  "workflow.path",
-  "run.id",
-  "run.run_attempt",
-  "run.event",
-  "run.conclusion",
-  "run.head_branch",
-  "run.head_repository",
-  "run.head_repository_id",
-  "run.cross_repository",
-  "run.head_sha",
-  "run.html_url",
-] as const;
-
-export type GitHubRunRefusalReason = "malformed_request" | "wrong_repository" | "stale_event";
-
 /** Listing lag tolerated behind the cursor before a run counts as seen. */
 export const CURSOR_OVERLAP_MS = 10 * 60 * 1000;
-/** Runs older than this are refused as `stale_event`. */
-export const DEFAULT_MAX_EVENT_AGE_MS = 72 * 60 * 60 * 1000;
 export const GITHUB_RUNS_PER_PAGE = 20;
 export const MAX_PINNED_WORKFLOW_FILES = 4;
-const MAX_FIELD_LENGTH = 256;
 const MAX_LISTING_BYTES = 1024 * 1024;
 const MAX_PER_PAGE = 30;
 const REQUEST_DEADLINE_MS = 10_000;
 const MIN_INTERVAL_MS = 60_000;
 const MAX_INTERVAL_MS = 86_400_000;
 
-const HEAD_SHA = /^[0-9a-f]{40}$/;
-const POSITIVE_INTEGER = /^[1-9][0-9]{0,15}$/;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: the class names the refused characters.
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
-/** GitHub REST timestamps: second-precision UTC. */
-const GITHUB_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$/;
 const WORKFLOW_FILE = /^[A-Za-z0-9_.-]{1,100}\.ya?ml$/;
-
-export type GitHubRunNormalization =
-  | Readonly<{ kind: "event"; semanticKey: string; fields: Readonly<Record<string, string>>; updatedAtMs: number }>
-  | Readonly<{ kind: "refused"; reason: GitHubRunRefusalReason; semanticKey: string; updatedAtMs?: number }>;
-
-const boundedText = (value: unknown): string | undefined =>
-  typeof value === "string" && value.length > 0 && value.length <= MAX_FIELD_LENGTH && !CONTROL.test(value) ? value : undefined;
-
-const decimalId = (value: unknown): string | undefined => {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return undefined;
-  const text = String(value);
-  return POSITIVE_INTEGER.test(text) ? text : undefined;
-};
-
-const parseTimestamp = (value: unknown): number | undefined => {
-  if (typeof value !== "string" || !GITHUB_TIMESTAMP.test(value)) return undefined;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : undefined;
-};
-
-/** Source-independent identity: a run seen by poll or by push is one key. */
-export const workflowRunSemanticKey = (id: string, attempt: string) => `workflow_run:${id}:${attempt}:completed`;
-
-const HEAD_REPOSITORY_OWNER = /^[A-Za-z0-9_-]{1,39}$/;
-
-/**
- * A run's head repository name as an event may carry it: `owner/repo`, the
- * owner of letters, digits, `_` and `-` (at most 39; a managed-user account
- * carries an underscore), the repository as in {@link repositoryName}.
- */
-function headRepositoryName(value: unknown): string | undefined {
-  const name = repositoryName(value);
-  return name !== undefined && HEAD_REPOSITORY_OWNER.test(name.split("/")[0] as string) ? name : undefined;
-}
-
-/**
- * A member of an object as proof of where a run came from: its value only
- * when the object is not a proxy and the member is its own data property. A
- * getter, an inherited member, a proxy, or anything that throws is no proof.
- * Parsed JSON, which is what GitHub answers with, is always own data.
- */
-function ownData(object: unknown, key: string): unknown {
-  try {
-    if (typeof object !== "object" || object === null || types.isProxy(object)) return undefined;
-    const descriptor = Object.getOwnPropertyDescriptor(object, key);
-    return descriptor !== undefined && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-const asciiLower = (value: string) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-
-/**
- * The run's repository against the configured one: the same text, or the same
- * without regard to ASCII case (GitHub answers with its own spelling). Only
- * ASCII letters are folded: a character that merely lower-cases to one is not
- * that letter. Text outside the `owner/repo` grammar that both sides agree on
- * is still accepted, as in 0.1.1.
- */
-const sameRunRepository = (canonical: string, configured: string) =>
-  canonical === configured || (typeof configured === "string" && asciiLower(canonical) === asciiLower(configured));
-
-/**
- * One REST `workflow_run` to allow-listed fields, or a refusal. Refusals:
- * `malformed_request` for a missing or invalid id, attempt, status,
- * conclusion, path, event, SHA, URL, branch or timestamp, or a timestamp in
- * the future; `wrong_repository` when `repository.full_name` is not
- * `repository` (compared without regard to ASCII case; the event carries
- * GitHub's spelling); `stale_event` when `updated_at` is older than
- * `maxEventAgeMs`. Numbers are carried as canonical decimal strings.
- *
- * Of the head repository the event says what is not text a fork's owner
- * writes: `run.head_repository_id`, its numeric id when it is a positive safe
- * integer; `run.cross_repository`, `"false"` only when that id is the polled
- * repository's own and the head repository's name is this repository's, each
- * proved from own data (never a getter, an inherited member or a proxy); `run.head_repository`, its name, only when it is a valid
- * `owner/repo`; and `run.head_branch` only when `run.cross_repository` is
- * `"false"`. Which rows are admitted is not changed by any of this.
- */
-export function normalizeGitHubWorkflowRun(
-  run: unknown,
-  context: { repository: string; receivedAt: number; maxEventAgeMs?: number },
-): GitHubRunNormalization {
-  const value = isRecord(run) ? run : undefined;
-  const id = decimalId(value?.id);
-  const attempt = decimalId(value?.run_attempt);
-  const semanticKey = workflowRunSemanticKey(id ?? "invalid", attempt ?? "invalid");
-  const updatedAtMs = parseTimestamp(value?.updated_at);
-  const refuse = (reason: GitHubRunRefusalReason): GitHubRunNormalization => ({
-    kind: "refused",
-    reason,
-    semanticKey,
-    ...(updatedAtMs === undefined ? {} : { updatedAtMs }),
-  });
-  if (!value || !id || !attempt || updatedAtMs === undefined) return refuse("malformed_request");
-  if (value.status !== "completed") return refuse("malformed_request");
-  // Read as 0.1.1 reads it. The object the name came from is kept: it is the one proof is asked of.
-  let polled: unknown;
-  // biome-ignore lint/suspicious/noAssignInExpressions: the second read is the one whose name is used.
-  const repository = boundedText(isRecord(value.repository) ? (polled = value.repository).full_name : undefined);
-  if (!repository) return refuse("malformed_request");
-  if (!sameRunRepository(repository, context.repository)) return refuse("wrong_repository");
-  const conclusion = boundedText(value.conclusion);
-  const event = boundedText(value.event);
-  const workflowPath = boundedText(value.path);
-  const headSha = typeof value.head_sha === "string" && HEAD_SHA.test(value.head_sha) ? value.head_sha : undefined;
-  // Exact, never a prefix or a parse: a consumer may hand this URL on, so it
-  // must point at this run in this repository and nowhere else.
-  const htmlUrl = value.html_url === `https://github.com/${repository}/actions/runs/${id}` ? value.html_url : undefined;
-  if (!conclusion || !event || !workflowPath || !headSha || !htmlUrl) return refuse("malformed_request");
-  // A branch-less run or a deleted fork carries null: absent is honest.
-  const headBranch = value.head_branch === null ? undefined : boundedText(value.head_branch);
-  if (value.head_branch !== null && headBranch === undefined) return refuse("malformed_request");
-  // Which rows are admitted is 0.1.1's: a deleted fork carries null, anything else must be an
-  // object with bounded text for a name. What the event says of the head repository is not.
-  const headRepositoryValue = value.head_repository;
-  const headFullName =
-    headRepositoryValue === null ? undefined : boundedText(isRecord(headRepositoryValue) ? headRepositoryValue.full_name : undefined);
-  if (headRepositoryValue !== null && headFullName === undefined) return refuse("malformed_request");
-  // A fork's name is text its owner writes: carried only when it is an `owner/repo`, otherwise left out.
-  const headRepository = headFullName === undefined ? undefined : headRepositoryName(headFullName);
-  const maxAge = context.maxEventAgeMs ?? DEFAULT_MAX_EVENT_AGE_MS;
-  if (updatedAtMs < context.receivedAt - maxAge) return refuse("stale_event");
-  if (updatedAtMs > context.receivedAt) return refuse("malformed_request");
-  // Every 0.1.1 check is done, read exactly as 0.1.1 reads: the row is admitted. What follows
-  // cannot change that, and cannot throw. Where the run came from is proved from own data only,
-  // asked of the very objects whose names were admitted above: each one's name and id.
-  let headRepositoryId: string | undefined;
-  let crossRepository: "true" | "false" = "true";
-  try {
-    headRepositoryId = decimalId(ownData(headRepositoryValue, "id"));
-    const repositoryId = decimalId(ownData(polled, "id"));
-    const headName = ownData(headRepositoryValue, "full_name");
-    // From the repository itself only when the names admitted are those objects' own data, the
-    // head repository's name is this repository's, and the ids are both known and equal. Every
-    // other case, a deleted fork included, is another repository.
-    if (
-      !types.isProxy(value) &&
-      ownData(polled, "full_name") === repository &&
-      typeof headName === "string" &&
-      headName === headFullName &&
-      sameRunRepository(headName, repository) &&
-      headRepositoryId !== undefined &&
-      headRepositoryId === repositoryId
-    ) {
-      crossRepository = "false";
-    }
-  } catch {
-    headRepositoryId = undefined;
-    crossRepository = "true";
-  }
-  const fields: Record<string, string> = {
-    repository,
-    "workflow.path": workflowPath,
-    "run.id": id,
-    "run.run_attempt": attempt,
-    "run.event": event,
-    "run.conclusion": conclusion,
-    "run.head_sha": headSha,
-    "run.html_url": htmlUrl,
-  };
-  // A fork's branch name is text its owner writes, and a fork may name its branch `main`.
-  if (headBranch !== undefined && crossRepository === "false") fields["run.head_branch"] = headBranch;
-  if (headRepository !== undefined) fields["run.head_repository"] = headRepository;
-  if (headRepositoryId !== undefined) fields["run.head_repository_id"] = headRepositoryId;
-  fields["run.cross_repository"] = crossRepository;
-  return { kind: "event", semanticKey, fields, updatedAtMs };
-}
 
 export type GitHubWorkflowRunListing =
   /** `partial`: the page is full, so runs older than it may exist; `githubPollStep` decides whether that matters. */
@@ -416,62 +263,8 @@ export function githubPollStep(input: {
 
 // ---- New issues and new pull requests ---------------------------------------
 
-/** The resources reported when they are opened. */
-export type GitHubCreatedResource = "issue" | "pull_request";
-
-/** Fields a normalized issue may carry. Matchers can name only these. */
-export const GITHUB_ISSUE_FIELDS = [
-  "repository",
-  "issue.id",
-  "issue.number",
-  "issue.html_url",
-  "issue.author_association",
-  "issue.created_at",
-] as const;
-
-/** Fields a normalized pull request may carry. Matchers can name only these. */
-export const GITHUB_PULL_REQUEST_FIELDS = [
-  "repository",
-  "pull_request.id",
-  "pull_request.number",
-  "pull_request.html_url",
-  "pull_request.author_association",
-  "pull_request.created_at",
-  "pull_request.draft",
-  "pull_request.base_ref",
-  "pull_request.head_sha",
-  "pull_request.head_repository_id",
-  "pull_request.cross_repository",
-] as const;
-
-export type GitHubItemRefusalReason = GitHubRunRefusalReason;
-
-export type GitHubItemNormalization =
-  | Readonly<{
-      kind: "event";
-      semanticKey: string;
-      /** The item's number in the repository: what a poll's cursor counts in. */
-      number: number;
-      fields: Readonly<Record<string, string>>;
-      createdAtMs: number;
-    }>
-  | Readonly<{ kind: "refused"; reason: GitHubItemRefusalReason; semanticKey: string; number?: number; createdAtMs?: number }>;
-
 /** What a poll hands on for one number: a normalization that always says which number it is. */
 export type GitHubItemObservation = GitHubItemNormalization & { readonly number: number };
-
-/**
- * Source-independent identity, built from GitHub's global id (not the
- * per-repository number): a webhook `issues` delivery with action `opened`
- * carries the same `issue.id`, so poll and push give one key.
- */
-export const issueSemanticKey = (id: string) => `issue:${id}:opened`;
-/** As {@link issueSemanticKey}, from the `pull_request.id` a `pull_request` delivery carries. */
-export const pullRequestSemanticKey = (id: string) => `pull_request:${id}:opened`;
-
-/** GitHub's closed set: how the author relates to the repository. Anything else is refused. */
-const AUTHOR_ASSOCIATIONS = ["COLLABORATOR", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", "MEMBER", "NONE", "OWNER"];
-const API_REPOSITORY_URL = "https://api.github.com/repos/";
 
 /** The first page of a listing: GitHub's largest, so it serves as many numbers as one request can. */
 const ITEMS_PER_PAGE = 100;
@@ -518,184 +311,6 @@ const TOP_CONFIRMATIONS = 3;
  */
 const MAX_ITEM_PAGE_BYTES = 64 * 1024 * 1024;
 const MAX_ITEM_BYTES = 2 * 1024 * 1024;
-/**
- * How far ahead of the caller's clock a creation time may lie. Further is
- * not a clock running slow but a value that cannot be right.
- */
-const FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
-
-const REPOSITORY_PART = /^[A-Za-z0-9_.-]{1,100}$/;
-
-/**
- * A GitHub `owner/repo`: two parts of letters, digits, `.`, `_` and `-`, at
- * most 100 each, neither of them `.` or `..`. For the repository a caller
- * configures for issues and pull requests, and for the name GitHub returns
- * of it: anything else is not a repository name, so no URL is built from it
- * and it never reaches an event.
- */
-function repositoryName(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const [owner, repo, extra] = value.split("/");
-  if (owner === undefined || repo === undefined || extra !== undefined) return undefined;
-  for (const part of [owner, repo]) if (!REPOSITORY_PART.test(part) || part === "." || part === "..") return undefined;
-  return value;
-}
-
-/**
- * GitHub names are case-insensitive and it answers with its own casing
- * whatever was asked. Both names passed the grammar first, so only ASCII
- * letters are ever folded.
- */
-const sameRepository = (canonical: string, configured: string | undefined) =>
-  configured !== undefined && canonical.toLowerCase() === configured.toLowerCase();
-
-/** A GitHub timestamp that names a real instant: `Date.parse` alone rolls 31 February over into March. */
-function parseCreatedAt(value: unknown): number | undefined {
-  const ms = parseTimestamp(value);
-  return ms !== undefined && new Date(ms).toISOString().slice(0, 19) === (value as string).slice(0, 19) ? ms : undefined;
-}
-
-/** An item's number in the repository, when it can serve as one. */
-const itemNumber = (item: unknown): number | undefined =>
-  isRecord(item) && typeof item.number === "number" && Number.isSafeInteger(item.number) && item.number >= 1 ? item.number : undefined;
-
-/**
- * The issues endpoints return pull requests too, marked by a `pull_request`
- * member. Such an item is not an issue.
- */
-const listedAsPullRequest = (item: unknown): boolean => isRecord(item) && Object.hasOwn(item, "pull_request");
-
-/**
- * A base branch name as an event may carry it: letters, digits, `.`, `_`,
- * `-` and `/`, starting with a letter or digit, at most 100 characters,
- * with no `..` or `//` and no `.lock` or `/` at the end. A conservative
- * filter, not Git's rule for a ref: Git allows far more, and whoever may
- * create a branch chooses its name, so a name outside the filter is left
- * out rather than passed on.
- */
-const BASE_REF = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
-const baseRef = (value: string): string | undefined =>
-  BASE_REF.test(value) && !value.includes("..") && !value.includes("//") && !value.endsWith(".lock") && !value.endsWith("/") ? value : undefined;
-
-/** An issue names its repository only as an API URL; the pull request as `base.repo.full_name`. */
-function itemRepository(resource: GitHubCreatedResource, value: Record<string, unknown>): string | undefined {
-  if (resource === "pull_request") return repositoryName(isRecord(value.base) && isRecord(value.base.repo) ? value.base.repo.full_name : undefined);
-  const url = boundedText(value.repository_url);
-  return url?.startsWith(API_REPOSITORY_URL) ? repositoryName(url.slice(API_REPOSITORY_URL.length)) : undefined;
-}
-
-function normalizeCreated(
-  resource: GitHubCreatedResource,
-  item: unknown,
-  context: { repository: string; receivedAt: number; maxEventAgeMs?: number },
-): GitHubItemNormalization {
-  const value = isRecord(item) ? item : undefined;
-  const id = decimalId(value?.id);
-  const semanticKey = (resource === "issue" ? issueSemanticKey : pullRequestSemanticKey)(id ?? "invalid");
-  const createdAtMs = parseCreatedAt(value?.created_at);
-  const placed = itemNumber(value);
-  const refuse = (reason: GitHubItemRefusalReason): GitHubItemNormalization => ({
-    kind: "refused",
-    reason,
-    semanticKey,
-    ...(placed === undefined ? {} : { number: placed }),
-    ...(createdAtMs === undefined ? {} : { createdAtMs }),
-  });
-  const number = decimalId(value?.number);
-  if (!value || !id || !number || placed === undefined || createdAtMs === undefined) return refuse("malformed_request");
-  if (resource === "issue" && listedAsPullRequest(value)) return refuse("malformed_request");
-  const repository = itemRepository(resource, value);
-  if (!repository) return refuse("malformed_request");
-  // The configured name is checked against the grammar before any case is folded.
-  if (!sameRepository(repository, repositoryName(context.repository))) return refuse("wrong_repository");
-  // Exact, never a prefix or a parse: a consumer may hand this URL on, so it
-  // must point at this item in this repository and nowhere else. It is built
-  // from GitHub's spelling of the name, which passed the grammar above.
-  const htmlUrl = value.html_url === `https://github.com/${repository}/${resource === "issue" ? "issues" : "pull"}/${number}` ? value.html_url : undefined;
-  const association = AUTHOR_ASSOCIATIONS.find((known) => known === value.author_association);
-  if (!htmlUrl || !association) return refuse("malformed_request");
-  const fields: Record<string, string> = {
-    repository,
-    [`${resource}.id`]: id,
-    [`${resource}.number`]: number,
-    [`${resource}.html_url`]: htmlUrl,
-    [`${resource}.author_association`]: association,
-    [`${resource}.created_at`]: value.created_at as string,
-  };
-  if (resource === "pull_request") {
-    const base = isRecord(value.base) ? value.base : undefined;
-    const head = isRecord(value.head) ? value.head : undefined;
-    const headSha = typeof head?.sha === "string" && HEAD_SHA.test(head.sha) ? head.sha : undefined;
-    const baseRepositoryId = decimalId(isRecord(base?.repo) ? base.repo.id : undefined);
-    if (typeof value.draft !== "boolean" || typeof base?.ref !== "string" || !baseRepositoryId || !head || !headSha) return refuse("malformed_request");
-    // A deleted fork carries null: absent is honest. Of the head repository only its id is read.
-    // Its name is a phrase its owner wrote, and the owner is whoever opened the pull request.
-    const headRepositoryId = head.repo === null ? undefined : decimalId(isRecord(head.repo) ? head.repo.id : undefined);
-    if (head.repo !== null && headRepositoryId === undefined) return refuse("malformed_request");
-    fields["pull_request.draft"] = String(value.draft);
-    fields["pull_request.head_sha"] = headSha;
-    if (headRepositoryId !== undefined) fields["pull_request.head_repository_id"] = headRepositoryId;
-    // From another repository, or from one that is gone and cannot be shown to be this one.
-    fields["pull_request.cross_repository"] = String(headRepositoryId !== baseRepositoryId);
-    // The branch name is chosen by whoever may create a branch. Outside its
-    // filter it is left out: the pull request is still real, and the event
-    // says less rather than carrying text.
-    const ref = baseRef(base.ref);
-    if (ref !== undefined) fields["pull_request.base_ref"] = ref;
-  }
-  const maxAge = context.maxEventAgeMs ?? DEFAULT_MAX_EVENT_AGE_MS;
-  if (createdAtMs < context.receivedAt - maxAge) return refuse("stale_event");
-  if (createdAtMs > context.receivedAt + FUTURE_TOLERANCE_MS) return refuse("malformed_request");
-  return { kind: "event", semanticKey, number: placed, fields, createdAtMs };
-}
-
-/**
- * One REST issue to allow-listed fields, or a refusal. The title, body,
- * labels and every login are never read. Refusals: `malformed_request` for a
- * missing or invalid id, number, repository URL (one that does not name an
- * `owner/repo` included), page URL, author association or timestamp (one
- * that is no real date, or more than a day ahead of `receivedAt`, included),
- * or an item that is a pull request (it has a `pull_request` member);
- * `wrong_repository` when `repository_url` names another repository than
- * `repository`, compared without regard to case, or when `repository` is not
- * an `owner/repo` itself; `stale_event` when `created_at` is older than
- * `maxEventAgeMs`. Numbers are carried as canonical decimal strings, and
- * `repository` and the page URL in GitHub's spelling.
- */
-export function normalizeGitHubIssue(
-  issue: unknown,
-  context: { repository: string; receivedAt: number; maxEventAgeMs?: number },
-): GitHubItemNormalization {
-  return normalizeCreated("issue", issue, context);
-}
-
-/**
- * One REST pull request (as the pulls endpoints return it) to allow-listed
- * fields, or a refusal. The title, body, labels, every `login`, the head
- * branch name and the head repository's name are never read: the person
- * opening it chooses them. Refusals: `malformed_request` for a missing or
- * invalid id, number, base repository name or id, page URL, author
- * association, draft flag, head SHA, head repository id or timestamp, or a
- * base branch of the wrong type; `wrong_repository` when
- * `base.repo.full_name` names another repository than `repository`,
- * compared without regard to case, or when `repository` is not an
- * `owner/repo` itself; `stale_event` when `created_at` is older than
- * `maxEventAgeMs`. `draft` is carried as `"true"` or `"false"`.
- *
- * Of the head repository the event says two things, neither of them text:
- * `pull_request.head_repository_id`, GitHub's number for it, left out when
- * the fork was deleted; and `pull_request.cross_repository`, `"true"` when
- * that id is not the base repository's or the head repository is gone.
- * `pull_request.base_ref` is left out when the branch name does not pass a
- * conservative filter (letters, digits, `.`, `_`, `-` and `/`; at most 100
- * characters; no `..`, `//`, trailing `/` or `.lock`).
- */
-export function normalizeGitHubPullRequest(
-  pullRequest: unknown,
-  context: { repository: string; receivedAt: number; maxEventAgeMs?: number },
-): GitHubItemNormalization {
-  return normalizeCreated("pull_request", pullRequest, context);
-}
 
 /**
  * Where an issue or pull request poll stands, for one stream of one

@@ -21,13 +21,13 @@ Telltale is the Kontour suite's event actor. Its role is to turn what happens el
 ## Vocabulary
 
 - **Source:** A registered instance of a source type, with a consumer-chosen id, options, bindings and trust.
-- **Source type:** A summary, an option spec (secrets marked), an optional `plan()`, and `start(api)`. Built-ins: `webhook`, `github-poll`, `folder`.
+- **Source type:** A summary, an option spec (secrets marked), an optional `plan()`, and `start(api)`. Built-ins: `webhook`, `github-poll`, `github-webhook`, `folder`.
 - **Plan:** What adding a source would do, worked out before it starts: checked options, plain-language `does[]`, and whether it `opens` something new.
 - **Binding:** A non-serializable collaborator passed at `add()`: a credential store, a replay ledger, a `fetch`.
 - **Subscriber:** A function (events) or an object with `event` and optional `refusal` handlers.
 - **Event (`TelltaleEvent`):** `{schemaVersion, id, ts, topic, name, source, payload, trust, dedupKey, deliveryId?, occurredAt?, cause?, hops}`. Deep-frozen and redacted.
 - **Trust:** `owner` or `untrusted`. Default `untrusted`.
-- **dedupKey:** Semantic identity of a happening, the same across transports (`workflow_run:<id>:<attempt>:completed`, `issue:<id>:opened`, `pull_request:<id>:opened`).
+- **dedupKey:** Semantic identity of a happening, the same across transports (`workflow_run:<id>:<attempt>:<action>`, `check_suite:<id>:completed`, `issue:<id>:opened`, `pull_request:<id>:<action>`).
 - **Watermark:** The cursor of a GitHub issue or pull request poll. Every number at or below it has been classified, and if it was an item of the stream it has been handed on. GitHub numbers a repository's issues and pull requests in one sequence, so a poll walks the numbers above the watermark in ascending order: no clock is involved in what is new, and no number is skipped. The cursor also holds GitHub's id of the repository, and is never moved by a listing of another one. The watermark never passes the highest number found to be an item.
 - **Top:** The highest number a poll found to be an issue or pull request: the highest on the newest page of the issues listing, once a read of that number confirms it, or an item found by asking for the numbers just above it (an issue transferred in is not listed as newest).
 - **Baseline:** Where such a poll starts. With no cursor it reports nothing and takes the top as its watermark.

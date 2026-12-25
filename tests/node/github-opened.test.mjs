@@ -2690,7 +2690,27 @@ test("exports: what a consumer of the new streams needs, and no more", () => {
     "MAX_PINNED_WORKFLOW_FILES", "WORKFLOW_RUN_COMPLETED", "githubPollSourceType", "githubPollStep", "listGitHubWorkflowRuns",
     "normalizeGitHubWorkflowRun", "workflowRunSemanticKey", "folderSourceType", "maskTest",
   ];
-  assert.deepEqual(Object.keys(telltale).sort(), [...before, ...added].sort());
+  const webhook = [
+    "CHECK_SUITE_COMPLETED",
+    "GITHUB_CHECK_SUITE_ACTIONS",
+    "GITHUB_CHECK_SUITE_FIELDS",
+    "GITHUB_ISSUE_ACTIONS",
+    "GITHUB_PULL_REQUEST_ACTIONS",
+    "GITHUB_WEBHOOK_EVENTS",
+    "GITHUB_WEBHOOK_PULL_REQUEST_FIELDS",
+    "GITHUB_WORKFLOW_RUN_ACTIONS",
+    "PULL_REQUEST_CLOSED",
+    "PULL_REQUEST_READY_FOR_REVIEW",
+    "PULL_REQUEST_REOPENED",
+    "PULL_REQUEST_SYNCHRONIZE",
+    "WORKFLOW_RUN_IN_PROGRESS",
+    "WORKFLOW_RUN_REQUESTED",
+    "checkSuiteSemanticKey",
+    "githubWebhookSourceType",
+    "normalizeGitHubCheckSuite",
+    "normalizeGitHubWebhookDelivery",
+  ];
+  assert.deepEqual(Object.keys(telltale).sort(), [...before, ...added, ...webhook].sort());
   assert.equal(telltale.ISSUE_OPENED, "issue.opened");
   assert.equal(telltale.PULL_REQUEST_OPENED, "pull_request.opened");
   assert.deepEqual([...GITHUB_PULL_REQUEST_FIELDS].filter((field) => field.includes("head")), ["pull_request.head_sha", "pull_request.head_repository_id"], "no name of the head repository is a field");
