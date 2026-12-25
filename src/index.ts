@@ -103,5 +103,38 @@ export type {
   GitHubWorkflowRunListing,
 } from "./sources/github-poll.js";
 
+// github-webhook
+export {
+  CHECK_SUITE_COMPLETED,
+  GITHUB_CHECK_SUITE_ACTIONS,
+  GITHUB_CHECK_SUITE_FIELDS,
+  GITHUB_ISSUE_ACTIONS,
+  GITHUB_PULL_REQUEST_ACTIONS,
+  GITHUB_WEBHOOK_EVENTS,
+  GITHUB_WEBHOOK_PULL_REQUEST_FIELDS,
+  GITHUB_WORKFLOW_RUN_ACTIONS,
+  PULL_REQUEST_CLOSED,
+  PULL_REQUEST_READY_FOR_REVIEW,
+  PULL_REQUEST_REOPENED,
+  PULL_REQUEST_SYNCHRONIZE,
+  WORKFLOW_RUN_IN_PROGRESS,
+  WORKFLOW_RUN_REQUESTED,
+  checkSuiteSemanticKey,
+  normalizeGitHubCheckSuite,
+  normalizeGitHubWebhookDelivery,
+} from "./sources/github-normalize.js";
+export type {
+  GitHubCheckSuiteAction,
+  GitHubCheckSuiteNormalization,
+  GitHubIssueAction,
+  GitHubPullRequestAction,
+  GitHubWebhookEventType,
+  GitHubWebhookNormalization,
+  GitHubWebhookRefusalReason,
+  GitHubWorkflowRunAction,
+} from "./sources/github-normalize.js";
+export { githubWebhookSourceType } from "./sources/github-webhook.js";
+export type { GitHubWebhookBindings } from "./sources/github-webhook.js";
+
 // folder
 export { folderSourceType, maskTest } from "./sources/folder.js";

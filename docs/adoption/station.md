@@ -70,7 +70,7 @@ host.add({
       release: (key, token) => replayStore.release(key, token),
     },
     audit: { record: (e) => auditStore.record(e.reason, e.credentialId) /* or recordAggregatedNoise(e.count) */ },
-    budget, // shared with a future /api/webhooks/github/:sourceId route
+    budget, // shared with a /api/webhooks/github/:sourceId `github-webhook` source
   },
 });
 // Subscribe once at startup: an unsubscribed source accepts nothing (404 not_listening).

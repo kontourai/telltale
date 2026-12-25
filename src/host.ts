@@ -16,6 +16,7 @@ import {
 } from "./source-type.js";
 import { folderSourceType } from "./sources/folder.js";
 import { githubPollSourceType } from "./sources/github-poll.js";
+import { githubWebhookSourceType } from "./sources/github-webhook.js";
 import { webhookSourceType } from "./sources/webhook.js";
 import { InMemoryStateStore, type StateStore } from "./store.js";
 import { type Logger, type MaybePromise, type Refusal, silentLogger, type TelltaleEvent, type Trust } from "./types.js";
@@ -98,7 +99,7 @@ export interface TelltaleHostOptions {
   clock?: Clock;
   state?: StateStore;
   logger?: Logger;
-  /** Extra source types, by name, beside the built-ins (`webhook`, `github-poll`, `folder`). */
+  /** Extra source types, by name, beside the built-ins (`webhook`, `github-poll`, `github-webhook`, `folder`). */
   types?: Record<string, SourceType<any>>;
   /** Jitter source in [0, 1). Default `Math.random`. Tests pass a constant. */
   random?: () => number;
@@ -192,6 +193,7 @@ export class TelltaleHost {
     this.#maxHops = options.maxHops ?? DEFAULT_MAX_HOPS;
     this.registerType("webhook", webhookSourceType);
     this.registerType("github-poll", githubPollSourceType);
+    this.registerType("github-webhook", githubWebhookSourceType);
     this.registerType("folder", folderSourceType);
     for (const [name, type] of Object.entries(options.types ?? {})) this.registerType(name, type);
   }

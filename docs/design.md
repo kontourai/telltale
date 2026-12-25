@@ -708,6 +708,64 @@ holds whoever was slow.
   (replication delay, an account hidden and later restored), it is not
   reported.
 
+## The GitHub webhook (`github-webhook`)
+
+`github-webhook` combines the `signed-body` webhook guards with the shared
+GitHub normalizers (`src/sources/github-normalize.ts`) so push deliveries and
+polls produce identical allow-listed fields, refusal reasons and
+transport-agnostic `dedupKey`s.
+
+Order of checks (refuse at the first failure):
+
+1. Global unauthenticated budget (`budget.admit`), with in-flight admission
+   and post-trip noise aggregation.
+2. Per-credential attempt limit (`limiter`).
+3. Credential lookup (re-read per request, either static `secret` or bound
+   `credentials`, 32-character secret floor, immediate registration for
+   redaction).
+4. Header-only checks before reading the body: `X-GitHub-Delivery` shape,
+   `X-GitHub-Event` shape, and `X-Hub-Signature-256` `sha256=<64 hex>` shape.
+   Repeated headers in two spellings or arrays read as absent.
+5. Bounded body read (default 256 KiB).
+6. Constant-time HMAC-SHA256 verification over the raw received bytes. Once
+   verified, the unauthenticated admission is released.
+7. Strict UTF-8 JSON object parse and allow-listed normalization for the four
+   supported GitHub event types (`workflow_run`, `check_suite`,
+   `pull_request`, `issues`), checked against optional `repository` and
+   `events` allowlists and `maxEventAgeHours` freshness. Running
+   normalization after HMAC ensures unauthenticated callers cannot probe
+   configuration or trigger JSON parsing; running it before replay
+   reservation prevents unsupported or filtered GitHub events (such as
+   `ping`, `push` or `pull_request.labeled`) from filling the replay ledger
+   or tripping the unauthenticated flood budget. Normalization refusals
+   (`malformed_request`, `unsupported_event`, `wrong_repository`,
+   `stale_event`) are reported via `api.refuse()`.
+8. Atomic replay reservation keyed only on `(credentialId, "signed-body",
+   sha256(body))` — never on unsigned headers (`X-GitHub-Delivery` or
+   `X-GitHub-Event`) — with in-process exclusion, lease extension during slow
+   deliveries, commit on success, and release on `DeliveryError` (`503
+   delivery_failed`).
+9. Emit the normalized event with `deliveryId` set from `X-GitHub-Delivery`,
+   `occurredAt` from the event's timestamp, and transport-agnostic
+   `dedupKey`:
+
+   - `workflow_run` (`completed`, `requested`, `in_progress`) →
+     `workflow_run.<action>`, `workflow_run:<id>:<attempt>:<action>`.
+     `completed` shares the exact fields and validation of `github-poll`;
+     `requested` and `in_progress` allow `conclusion: null`.
+   - `check_suite` (`completed`) → `check_suite.completed`,
+     `check_suite:<id>:completed`. Carries only `GITHUB_CHECK_SUITE_FIELDS`;
+     `check_suite.head_branch` is filtered through the conservative branch
+     filter and omitted when outside it.
+   - `pull_request` (`opened`, `synchronize`, `closed`, `reopened`,
+     `ready_for_review`) → `pull_request.<action>`,
+     `pull_request:<id>:<action>`. Carries `GITHUB_PULL_REQUEST_FIELDS` plus
+     `pull_request.merged` when boolean (required on `closed`), and checks
+     freshness against `updated_at` for non-`opened` actions so older pull
+     requests updated or merged later are not refused as stale.
+   - `issues` (`opened`) → `issue.opened`, `issue:<id>:opened`, identical to
+     `github-poll`.
+
 ## The folder, and Ephemeris's directory watcher
 
 Ephemeris's `DirectoryWatcherSource` scans existing files at start and then
@@ -750,8 +808,5 @@ over a file or database.
 - Sources: MQTT, chat bots (with `owner` vouching and sending that decides
   where), FTP, HTTP poll (over Forage's pinned acquisition), command (in the
   consumer's sandbox).
-- A GitHub push normalizer for `signed-body` deliveries producing the same
-  `workflow_run.completed`, `issue.opened` and `pull_request.opened` events
-  and `dedupKey`s as the poll.
 - Ephemeris-backed scheduled events through the same intake.
 - A durable file `StateStore` and replay ledger for standalone use.

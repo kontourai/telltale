@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ReceivedRequest, ReceiveResult, SourceApi, SourceType } from "../source-type.js";
 import { DeliveryError, SourceStoppedError } from "../source-type.js";
 import type { MaybePromise } from "../types.js";
@@ -20,6 +20,23 @@ import {
   type UnauthenticatedBudget,
   type WebhookRefusalReason,
 } from "./webhook-guards.js";
+import {
+  CREDENTIAL_ID,
+  DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_PER_CREDENTIAL_PER_MINUTE,
+  DEFAULT_RETENTION_HOURS,
+  DEFAULT_UNAUTHENTICATED_PER_MINUTE,
+  DELIVERY,
+  HEADER_NAME,
+  MAX_MAX_BODY_BYTES,
+  MIN_LEASE_MS,
+  RATE_WINDOW_MS,
+  headerReader,
+  readBody,
+  signatureMatches,
+  staticCredentials,
+  webhookRefusal,
+} from "./webhook-http.js";
 
 /**
  * A webhook source: transport-agnostic verification of requests the consumer
@@ -93,34 +110,8 @@ const DEFAULT_KEPT_HEADERS = ["content-type", "user-agent", "x-github-event", "x
 const NEVER_KEPT = /^(authorization|proxy-authorization|cookie|set-cookie)$|signature|token|nonce|secret/i;
 
 const DEFAULT_WINDOW_SECONDS = 300;
-const DEFAULT_RETENTION_HOURS = 168;
-const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
-const MAX_MAX_BODY_BYTES = 10 * 1024 * 1024;
-const RATE_WINDOW_MS = 60_000;
-/** The shortest lease a reservation is extended by while its delivery runs. */
-const MIN_LEASE_MS = 60_000;
-const DEFAULT_PER_CREDENTIAL_PER_MINUTE = 60;
-const DEFAULT_UNAUTHENTICATED_PER_MINUTE = 300;
-
-const CREDENTIAL_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
 const TIMESTAMP = /^\d{10}$/;
-const DELIVERY = /^[A-Za-z0-9_.:-]{1,128}$/;
-const HEX_SIGNATURE = /^sha256=([a-f0-9]{64})$/i;
-const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/;
-
-const STATUS: Record<WebhookRefusalReason, 400 | 401 | 403 | 429 | 503> = {
-  disabled: 403,
-  unknown_token: 401,
-  revoked_token: 403,
-  malformed_request: 400,
-  stale_timestamp: 403,
-  invalid_signature: 403,
-  replay: 403,
-  rate_limited: 429,
-  policy_unavailable: 403,
-  delivery_failed: 503,
-};
 
 interface Planned {
   scheme: WebhookScheme;
@@ -265,7 +256,7 @@ export const webhookSourceType: SourceType<WebhookBindings> = {
         budget.fail(api.clock.now());
         record(reason, credentialId);
         api.log.warn("webhook request refused", { reason });
-        return refusal(reason, extra);
+        return webhookRefusal(reason, extra);
       };
 
       // 2. Per-credential attempts. Every attempt counts, accepted or not.
@@ -463,7 +454,7 @@ export const webhookSourceType: SourceType<WebhookBindings> = {
         if (error instanceof SourceStoppedError) return { accepted: false, status: 404, reason: "not_listening", retryable: true };
         if (error instanceof DeliveryError) {
           record("delivery_failed", credential.id);
-          return refusal("delivery_failed");
+          return webhookRefusal("delivery_failed");
         }
         throw error;
       }
@@ -475,7 +466,7 @@ export const webhookSourceType: SourceType<WebhookBindings> = {
       //    start more lookups than the budget allows.
       if (!budget.admit(api.clock.now())) {
         noise.note();
-        return refusal("rate_limited");
+        return webhookRefusal("rate_limited");
       }
       let admitted = true;
       const done = () => {
@@ -497,58 +488,6 @@ export const webhookSourceType: SourceType<WebhookBindings> = {
     });
   },
 };
-
-function refusal(reason: WebhookRefusalReason, extra: { retryAfterSeconds?: number } = {}): ReceiveResult {
-  return {
-    accepted: false,
-    status: STATUS[reason],
-    reason,
-    retryable: reason === "rate_limited" || reason === "delivery_failed",
-    ...extra,
-  };
-}
-
-function staticCredentials(id: string, secret: string): WebhookCredentials {
-  return { lookup: (presented) => ({ enabled: true, credential: presented === id ? { id, secret } : undefined }) };
-}
-
-/** The one signature comparison: format first, then equal lengths, then Node's constant-time primitive. */
-function signatureMatches(secret: string, signed: Buffer, signature: string | undefined): boolean {
-  const match = signature ? HEX_SIGNATURE.exec(signature) : null;
-  if (!match) return false;
-  const expected = createHmac("sha256", secret).update(signed).digest();
-  const received = Buffer.from(match[1]!, "hex");
-  return received.length === expected.length && timingSafeEqual(received, expected);
-}
-
-function headerReader(headers: ReceivedRequest["headers"]): (name: string) => string | undefined {
-  if (headers && typeof (headers as { get?: unknown }).get === "function") {
-    const h = headers as { get(name: string): string | null };
-    return (name) => h.get(name) ?? undefined;
-  }
-  // A repeated header is ambiguous for a credential: two spellings of one name,
-  // or an array of several values, read as absent. Never first-wins or last-wins.
-  const lower = new Map<string, string | null>();
-  for (const [k, v] of Object.entries((headers ?? {}) as Record<string, string | string[] | undefined>)) {
-    if (v === undefined) continue;
-    const name = k.toLowerCase();
-    const value = Array.isArray(v) ? (v.length === 1 ? v[0]! : null) : v;
-    lower.set(name, lower.has(name) ? null : value);
-  }
-  return (name) => lower.get(name.toLowerCase()) ?? undefined;
-}
-
-async function readBody(body: ReceivedRequest["body"], max: number): Promise<Buffer | null> {
-  let value: Uint8Array | string | null | undefined;
-  try {
-    value = typeof body === "function" ? await body() : body;
-  } catch {
-    return null;
-  }
-  if (value === null || value === undefined) return null;
-  const bytes = typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-  return bytes.length > max ? null : bytes;
-}
 
 /** JSON when it is valid UTF-8 JSON, else `{ text }`. Parsed only after the signature held. */
 function parseBody(bytes: Buffer): unknown {

@@ -4,9 +4,9 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Status: 0.1.3 <!-- x-release-please-version -->
-(published to npm as `@kontourai/telltale`). The webhook, GitHub poll and
-folder sources are implemented and tested; the contract may still change
-before 1.0.
+(published to npm as `@kontourai/telltale`). The webhook, GitHub poll,
+GitHub webhook and folder sources are implemented and tested; the contract may
+still change before 1.0.
 
 **The Kontour suite's event actor.** Layer: event actor, the sibling of
 [Ephemeris](https://github.com/kontourai/ephemeris) (the time actor).
@@ -70,6 +70,7 @@ These are enforced in code and each has a test that fails without it.
 | --- | --- | --- |
 | `webhook` | `received` `{ credentialId, body, headers }` | Transport-agnostic: your HTTP server passes the raw request to `host.receive()`. Schemes `signed-timestamp`, `signed-body` (GitHub), `bearer`. Replay ledger, per-credential limit, global unauthenticated budget. |
 | `github-poll` | `workflow_run.completed`, or with `reports`: `issue.opened` or `pull_request.opened` (allow-listed string fields) | Bounded requests, a cursor with overlap, freshness bound, refusals with closed reasons. An issue or pull request carries its id, number, URL, author association and creation time, never its title, body, labels, a `login`, the head branch name or a fork's name. A workflow run says where it came from by the fork's numeric id and whether it is another repository, carries the fork's name only when it is a valid `owner/repo`, and carries its head branch only when it is from this repository. Issues and pull requests are worked through by the number GitHub gives them, in ascending order: no clock decides what is new, no number is skipped, and a burst is caught up over later polls. The cursor is bound to GitHub's id of the repository, so a repository created again under an old name stops the source. A token must be allowed to read issues for either kind, and pull requests as well for `pull_request.opened`. The workflow-run source records each delivered run for good under its own state key (`run:<id>`), so an attempt whose record is stored is never emitted again, whatever the clock or the page does (the record is written after the emit: at least once); an older store is upgraded in place. The normalizers and cursor steps are exported as pure functions. |
+| `github-webhook` | `workflow_run.{completed,requested,in_progress}`, `check_suite.completed`, `pull_request.{opened,synchronize,closed,reopened,ready_for_review}`, `issue.opened` (allow-listed string fields) | First-class GitHub push webhook source: verifies `X-Hub-Signature-256` in constant time (`secret` or `credentials` binding), checks `X-GitHub-Event` and `X-GitHub-Delivery` (`deliveryId`), integrates replay ledger (keyed on signed body bytes), audit, per-credential limiter and global unauthenticated budget, optional `repository` and `events` allowlists, and shares normalizers with `github-poll` so poll and push emit identical allow-listed fields and `dedupKey`s with zero free text. |
 | `folder` | `added`, `changed` `{ file, size }` | Scans on the host's poll; a file counts once two scans agree. Never follows links; pins the folder's identity; bounded by files, folders, depth and entries. |
 
 MQTT, chat bots, FTP, HTTP polling and command sources are later slices.
